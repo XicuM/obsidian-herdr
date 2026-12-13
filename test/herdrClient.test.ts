@@ -77,6 +77,8 @@ describe('statusOf', () => {
     expect(statusOf({ address: 't1', status: { state: 'error' } })).toBe('blocked');
     expect(statusOf({ address: 't1', status: { state: 'idle' }, records: { bg: { state: 'working' } } })).toBe('monitoring');
     expect(statusOf({ address: 't1', status: { state: 'working', msg: '1 shell still running' } })).toBe('monitoring');
+    expect(statusOf({ address: 't1', status: { state: 'idle' } }, true)).toBe('monitoring');
+    expect(statusOf({ address: 't1', status: { state: 'done' } }, true)).toBe('monitoring');
     expect(statusOf({ address: 't1', status: { state: 'idle' }, turn: 3, labels: { 'herdr.seen': '2' } })).toBe('done');
     expect(statusOf({ address: 't1', status: { state: 'idle' }, turn: 3, labels: { 'herdr.seen': '3' } })).toBe('idle');
     expect(statusOf({ address: 't1', status: { state: 'idle' }, turn: 1 })).toBe('done');

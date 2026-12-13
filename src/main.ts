@@ -215,6 +215,14 @@ export default class HerdrPlugin extends Plugin {
 
     this.connect();
     void this.detectInstalledAgents();
+
+    // A command an agent left running ends without an event from herdr-core: while an agent other than
+    // Claude Code (which reports its own) is quiet or monitoring, look again every 5 s (busyTerminals).
+    this.registerInterval(window.setInterval(() => {
+      const quiet = [...this.convByTab.values()].some((c) => c.agent && c.agent !== 'claude'
+        && (c.status === 'idle' || c.status === 'done' || c.status === 'monitoring'));
+      if (quiet && !document.hidden) void this.refreshState();
+    }, 5000));
   }
 
   onunload() {
@@ -223,7 +231,7 @@ export default class HerdrPlugin extends Plugin {
     this.audioCtx = null;
   }
 
-  /** Connects to herdr-core: the vault's tabs again on every change it reports, so nothing polls. */
+  /** Connects to herdr-core: the vault's tabs again on every change it reports. */
   private connect() {
     this.disconnect();
     this.client = new HerdrClient();

@@ -609,12 +609,15 @@
   background-color: var(--color-green, var(--text-success, #a6e3a1));
 }
 
+/* Monitoring: the working spinner in sky blue, turning slower, as herdr-agents-plus draws it. */
 .herdr-status-ring {
   position: absolute;
   inset: 0;
   border-radius: 50%;
-  border: 1.5px solid var(--color-cyan, #89dceb);
+  border: 1.5px solid color-mix(in srgb, #89dceb 25%, transparent);
+  border-top-color: #89dceb;
   box-sizing: border-box;
+  animation: herdr-spin 2.4s linear infinite;
   pointer-events: none;
 }
 
@@ -626,6 +629,11 @@
   .herdr-status-spinner {
     animation: none;
     border-color: var(--color-yellow, var(--text-warning, #f9e2af));
+  }
+
+  .herdr-status-ring {
+    animation: none;
+    border-color: #89dceb;
   }
 }
 

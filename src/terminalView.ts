@@ -681,7 +681,7 @@ export class HerdrTerminalView extends ItemView {
 
       const innerEl = tabEl.createDiv({ cls: 'herdr-tab-inner' });
 
-      // Agent logo (or terminal icon for shells) with a spinning ring while working and a corner badge when done/blocked/monitoring.
+      // Agent logo (or terminal icon for shells): a spinner while working, a slow sky one while monitoring, a corner badge when done/blocked.
       const agent = (c.agent || '').toLowerCase();
       const logo = AGENT_LOGOS.find((l) => l.names.some((n) => agent.includes(n)));
       const statusEl = innerEl.createDiv({ cls: `herdr-tab-status status-${c.status}` });

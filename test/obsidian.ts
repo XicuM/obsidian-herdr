@@ -52,6 +52,9 @@ export class Plugin {
     return null;
   }
   async saveData(_data: any) {}
+  registerInterval(id: number) {
+    return id;
+  }
 }
 
 export class ItemView {

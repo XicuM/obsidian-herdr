@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import type { Conversation } from './resolver';
 
 export type AgentStatus = 'idle' | 'working' | 'blocked' | 'monitoring' | 'done' | 'unknown';
@@ -47,18 +47,22 @@ interface HcTerminal {
   created_ms?: number;
   title?: string;
   cwd?: string;
-  foreground?: { name?: string } | null;
+  pid?: number;
+  foreground?: { name?: string; pid?: number } | null;
   status?: { app?: string; state?: string; msg?: string } | null;
   records?: Record<string, { state?: string }>;
   labels?: Record<string, string>;
   turn?: number;
 }
 
-/** A terminal's status as Herdr shows it: `error` needs you, a background record keeps it `monitoring`, and an unseen turn is `done`. */
-export function statusOf(t: HcTerminal): AgentStatus {
+/**
+ * A terminal's status as Herdr shows it: `error` needs you, an unseen turn is `done`, and background work
+ * keeps it `monitoring`: a record still working (Claude Code's background shells), or [busy] (see [busyTerminals]).
+ */
+export function statusOf(t: HcTerminal, busy = false): AgentStatus {
   const state = t.status?.state;
   const records = Object.values(t.records ?? {});
-  if ((state === 'idle' || state === 'done') && records.some((r) => r?.state === 'working')) {
+  if ((state === 'idle' || state === 'done') && (busy || records.some((r) => r?.state === 'working'))) {
     return 'monitoring';
   }
   if (state === 'working' && (t.status?.msg ?? '').toLowerCase().includes('still running')) {
@@ -92,7 +96,7 @@ export function cleanTitle(raw?: string, cwd?: string, agent?: string | null): s
 }
 
 /** A vault's tabs from its terminals: live ones, oldest first, named by custom label, terminal title, or agent. */
-export function conversationsOf(terminals: HcTerminal[]): Conversation[] {
+export function conversationsOf(terminals: HcTerminal[], busy: ReadonlySet<string> = new Set()): Conversation[] {
   return terminals
     .filter((t) => t.state !== 'finished')
     .sort((a, b) => (a.created_ms ?? 0) - (b.created_ms ?? 0))
@@ -108,13 +112,46 @@ export function conversationsOf(terminals: HcTerminal[]): Conversation[] {
         tab_id: t.address,
         pane_id: t.address,
         agent,
-        status: statusOf(t),
+        status: statusOf(t, busy.has(t.address)),
         label,
         running: true,
         ...(typeof t.turn === 'number' ? { turn: t.turn } : {}),
         ...(!Number.isNaN(seen) ? { seen } : {})
       };
     });
+}
+
+/**
+ * The idle or done agents with a command of theirs still running, as herdr-agents-plus finds them. OpenCode
+ * ends its turn, saying idle, while a command it started runs on in a service every OpenCode shares, outside
+ * the terminal's process tree; but herdr-core gives each process started from a terminal its HC_TERMINAL_ID.
+ * A terminal is busy while a process with its id runs that isn't its shell, its agent, a helper named after
+ * the agent (opencode-pty), a shell, an MCP or language server or a JS runtime. Claude Code reports its own
+ * background work. Linux only: it reads /proc.
+ */
+export async function busyTerminals(terminals: HcTerminal[]): Promise<Set<string>> {
+  const busy = new Set<string>();
+  const quiet = terminals.filter((t) => (t.status?.state === 'idle' || t.status?.state === 'done')
+    && t.status.app && !t.status.app.startsWith('claude'));
+  if (!quiet.length || process.platform !== 'linux') return busy;
+  const out = await new Promise<string>((resolve) => execFile('sh', ['-c',
+    "grep -a -o -z '^HC_TERMINAL_ID=[^[:space:]]*' /proc/[0-9]*/environ 2>/dev/null | tr '\\0' '\\n'; ps -eo pid=,stat=,args="],
+  (_err, stdout) => resolve(stdout ?? '')));
+  const procs = new Map<number, { stat: string; args: string }>();
+  for (const m of out.matchAll(/^\s*(\d+)\s+(\S+)\s+(.*)$/gm)) procs.set(+m[1], { stat: m[2], args: m[3] });
+  for (const m of out.matchAll(/^\/proc\/(\d+)\/environ:HC_TERMINAL_ID=(\S+)$/gm)) {
+    const t = quiet.find((q) => q.address === m[2]);
+    const pid = +m[1];
+    const p = procs.get(pid);
+    if (!t || !p || pid === t.pid || pid === t.foreground?.pid || p.stat.startsWith('Z')) continue;
+    const base = (p.args.split(' ')[0].split('/').pop() ?? '').toLowerCase();
+    const stem = (t.foreground?.name ?? '').toLowerCase();
+    const helper = (stem && base.startsWith(stem)) || /mcp/i.test(p.args)
+      || /^(node|npm|npx|bun|deno|bash|zsh|sh|fish|clangd|gopls|rust-analyzer|pylsp|jdtls|zls)$/.test(base)
+      || /-(language-server|langserver|lsp|ls)$/.test(base);
+    if (!helper) busy.add(t.address);
+  }
+  return busy;
 }
 
 /**
@@ -262,7 +299,7 @@ export class HerdrClient {
   /** [vault]'s tabs: the terminals labelled with it. */
   async tabs(vault: string): Promise<Conversation[]> {
     const list = await this.call<{ terminals: HcTerminal[] }>('terminal.list', { labels: { [VAULT_LABEL]: vault } });
-    return conversationsOf(list.terminals);
+    return conversationsOf(list.terminals, await busyTerminals(list.terminals));
   }
 
   /**
