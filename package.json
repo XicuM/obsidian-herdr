@@ -1,6 +1,6 @@
 {
   "name": "obsidian-herdr",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Herdr AI coding agents inside Obsidian, through herdr-core: embedded terminal tabs, live status, and file drag-and-drop.",
   "main": "main.js",
   "scripts": {

@@ -183,6 +183,85 @@ describe('handleCustomKeyEvent', () => {
     expect(view.handleCustomKeyEvent(event)).toBe(true);
     expect(view.stream.sendInput).not.toHaveBeenCalled();
   });
+
+  describe('tabSwitchKeybind', () => {
+    const keyEvent = (overrides: Partial<KeyboardEvent> = {}) =>
+      ({
+        type: 'keydown',
+        key: 'ArrowRight',
+        shiftKey: false,
+        ctrlKey: false,
+        altKey: false,
+        metaKey: false,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+        ...overrides,
+      }) as unknown as KeyboardEvent;
+
+    beforeEach(() => {
+      const convs = [
+        { tab_id: 't1', pane_id: 'p1', agent: 'claude' },
+        { tab_id: 't2', pane_id: 'p2', agent: 'codex' },
+        { tab_id: 't3', pane_id: 'p3', agent: null },
+      ];
+      plugin.getConversations = () => convs;
+      view.switchToTab = vi.fn((c: any) => { view.currentTabId = c.tab_id; });
+      view.currentTabId = 't1';
+    });
+
+    it('cycles forward and backward with Alt+Left/Right by default, wrapping around', () => {
+      const right = keyEvent({ key: 'ArrowRight', altKey: true });
+      expect(view.handleCustomKeyEvent(right)).toBe(false);
+      expect(right.preventDefault).toHaveBeenCalled();
+      expect(right.stopPropagation).toHaveBeenCalled();
+      expect(view.switchToTab).toHaveBeenLastCalledWith(expect.objectContaining({ tab_id: 't2' }));
+
+      const left = keyEvent({ key: 'ArrowLeft', altKey: true });
+      expect(view.handleCustomKeyEvent(left)).toBe(false);
+      expect(view.switchToTab).toHaveBeenLastCalledWith(expect.objectContaining({ tab_id: 't1' }));
+
+      // Wrap from t1 backward to t3
+      expect(view.handleCustomKeyEvent(keyEvent({ key: 'ArrowLeft', altKey: true }))).toBe(false);
+      expect(view.switchToTab).toHaveBeenLastCalledWith(expect.objectContaining({ tab_id: 't3' }));
+
+      // Wrap from t3 forward to t1
+      expect(view.handleCustomKeyEvent(keyEvent({ key: 'ArrowRight', altKey: true }))).toBe(false);
+      expect(view.switchToTab).toHaveBeenLastCalledWith(expect.objectContaining({ tab_id: 't1' }));
+    });
+
+    it('ignores keyup events for the tab switch shortcut', () => {
+      const up = keyEvent({ type: 'keyup', key: 'ArrowRight', altKey: true });
+      expect(view.handleCustomKeyEvent(up)).toBe(true);
+      expect(view.switchToTab).not.toHaveBeenCalled();
+      expect(up.preventDefault).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['ctrl-shift-arrows', { key: 'ArrowRight', ctrlKey: true, shiftKey: true }, { key: 'ArrowLeft', ctrlKey: true, shiftKey: true }],
+      ['ctrl-alt-arrows', { key: 'ArrowRight', ctrlKey: true, altKey: true }, { key: 'ArrowLeft', ctrlKey: true, altKey: true }],
+      ['ctrl-page', { key: 'PageDown', ctrlKey: true }, { key: 'PageUp', ctrlKey: true }],
+    ] as const)('supports %s preset and ignores Alt+ArrowRight', (preset, nextEv, prevEv) => {
+      plugin.settings.tabSwitchKeybind = preset;
+
+      const altRight = keyEvent({ key: 'ArrowRight', altKey: true });
+      expect(view.handleCustomKeyEvent(altRight)).toBe(true);
+      expect(view.switchToTab).not.toHaveBeenCalled();
+
+      expect(view.handleCustomKeyEvent(keyEvent(nextEv))).toBe(false);
+      expect(view.switchToTab).toHaveBeenLastCalledWith(expect.objectContaining({ tab_id: 't2' }));
+
+      expect(view.handleCustomKeyEvent(keyEvent(prevEv))).toBe(false);
+      expect(view.switchToTab).toHaveBeenLastCalledWith(expect.objectContaining({ tab_id: 't1' }));
+    });
+
+    it('passes Alt+ArrowRight through to xterm when disabled', () => {
+      plugin.settings.tabSwitchKeybind = 'off';
+      const ev = keyEvent({ key: 'ArrowRight', altKey: true });
+      expect(view.handleCustomKeyEvent(ev)).toBe(true);
+      expect(ev.preventDefault).not.toHaveBeenCalled();
+      expect(view.switchToTab).not.toHaveBeenCalled();
+    });
+  });
 });
 
 describe('attachToPane', () => {

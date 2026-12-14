@@ -1,7 +1,7 @@
 {
   "id": "herdr",
   "name": "Herdr",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minAppVersion": "1.13.0",
   "description": "Run and watch Herdr AI coding agents in a terminal view beside your notes, through the Herdr desktop app.",
   "author": "XicuM",

@@ -45,7 +45,7 @@ describe('settings', () => {
   it('loads defaults merged with saved data', async () => {
     plugin.loadData = async () => ({ fontSize: 18 });
     await plugin.loadSettings();
-    expect(plugin.settings).toEqual({ fontSize: 18, themeMode: 'auto', sendToAgentMenu: true, completionSound: true, tabOrder: [], agentSkillOffered: false });
+    expect(plugin.settings).toEqual({ fontSize: 18, themeMode: 'auto', sendToAgentMenu: true, completionSound: true, tabSwitchKeybind: 'alt-arrows', tabOrder: [], agentSkillOffered: false });
   });
 
   it('controls the "Send to agent" context menu item via sendToAgentMenu setting', () => {

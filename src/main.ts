@@ -10,11 +10,14 @@ import { HerdrTerminalView, HERDR_VIEW_TYPE } from './terminalView';
 import { RenameTabModal } from './renameModal';
 import { criticMarkupEditor, renderCriticMarkup, resolveAll, changeAt } from './criticMarkup';
 
+export type TabSwitchKeybind = 'alt-arrows' | 'ctrl-shift-arrows' | 'ctrl-alt-arrows' | 'ctrl-page' | 'off';
+
 export interface HerdrSettings {
   themeMode: 'auto' | 'dark' | 'light';
   fontSize: number;
   sendToAgentMenu: boolean;
   completionSound: boolean;
+  tabSwitchKeybind: TabSwitchKeybind;
   tabOrder?: string[];
   agentSkillOffered: boolean;
 }
@@ -24,6 +27,7 @@ const DEFAULT_SETTINGS: HerdrSettings = {
   fontSize: 16,
   sendToAgentMenu: true,
   completionSound: true,
+  tabSwitchKeybind: 'alt-arrows',
   tabOrder: [],
   agentSkillOffered: false
 };
@@ -703,6 +707,21 @@ export class HerdrSettingTab extends PluginSettingTab {
         control: {
           key: 'completionSound',
           type: 'toggle',
+        },
+      },
+      {
+        name: 'Tab switch shortcut',
+        desc: 'Keyboard shortcut to cycle between tabs while the terminal is focused.',
+        control: {
+          key: 'tabSwitchKeybind',
+          type: 'dropdown',
+          options: {
+            'alt-arrows': 'Alt + Left / Right',
+            'ctrl-shift-arrows': 'Ctrl + Shift + Left / Right',
+            'ctrl-alt-arrows': 'Ctrl + Alt + Left / Right',
+            'ctrl-page': 'Ctrl + PageUp / PageDown',
+            off: 'Disabled',
+          },
         },
       },
     ];

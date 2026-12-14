@@ -519,7 +519,48 @@ export class HerdrTerminalView extends ItemView {
       event.preventDefault();
       return false;
     }
+
+    if (event.type === 'keydown') {
+      const step = this.matchTabSwitchKey(event);
+      if (step !== 0) {
+        event.preventDefault();
+        event.stopPropagation?.();
+        this.stepTab(step);
+        return false;
+      }
+    }
     return true;
+  }
+
+  private matchTabSwitchKey(event: KeyboardEvent): 1 | -1 | 0 {
+    const keybind = this.plugin.settings?.tabSwitchKeybind ?? 'alt-arrows';
+    if (keybind === 'off' || event.metaKey) return 0;
+
+    if (keybind === 'ctrl-page') {
+      if (event.ctrlKey && !event.shiftKey && !event.altKey) {
+        if (event.key === 'PageUp') return -1;
+        if (event.key === 'PageDown') return 1;
+      }
+      return 0;
+    }
+
+    const dir = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+    if (dir === 0) return 0;
+
+    const matchesMods =
+      keybind === 'alt-arrows' ? event.altKey && !event.ctrlKey && !event.shiftKey
+      : keybind === 'ctrl-shift-arrows' ? event.ctrlKey && event.shiftKey && !event.altKey
+      : event.ctrlKey && event.altKey && !event.shiftKey; // 'ctrl-alt-arrows'
+
+    return matchesMods ? dir : 0;
+  }
+
+  private stepTab(step: 1 | -1) {
+    const convs = this.plugin.getConversations();
+    if (convs.length === 0) return;
+    const idx = convs.findIndex((c) => c.tab_id === this.currentTabId);
+    const nextIdx = idx === -1 ? (step > 0 ? 0 : convs.length - 1) : (idx + step + convs.length) % convs.length;
+    this.switchToTab(convs[nextIdx]);
   }
 
   private getStatusBarOverlap(): number {
