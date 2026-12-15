@@ -203,16 +203,21 @@ export default class HerdrPlugin extends Plugin {
     this.registerDomEvent(document, 'contextmenu', (e) => {
       if (!this.settings.sendToAgentMenu) return;
       const ref = this.readingSelectionRef();
-      if (!ref || e.defaultPrevented) return;
-      e.preventDefault();
-      const text = window.getSelection()?.toString() ?? '';
-      const menu = new Menu().addItem((item) => item
-        .setTitle('Copy')
-        .setIcon('lucide-copy')
-        .setSection('clipboard')
-        .onClick(() => void navigator.clipboard.writeText(text)));
+      const ev = e as MouseEvent & { __readingMenu?: Menu };
+      if (!ref || (e.defaultPrevented && !ev.__readingMenu)) return;
+      const menu = ev.__readingMenu ?? new Menu();
+      if (!ev.__readingMenu) {
+        e.preventDefault();
+        ev.__readingMenu = menu;
+        const text = window.getSelection()?.toString() ?? '';
+        menu.addItem((item) => item
+          .setTitle('Copy')
+          .setIcon('lucide-copy')
+          .setSection('clipboard')
+          .onClick(() => void navigator.clipboard.writeText(text)));
+        queueMicrotask(() => menu.showAtMouseEvent(e));
+      }
       this.addSendItem(menu, ref);
-      menu.showAtMouseEvent(e);
     });
 
     this.addSettingTab(new HerdrSettingTab(this.app, this));
