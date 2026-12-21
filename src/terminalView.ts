@@ -116,7 +116,7 @@ export class HerdrTerminalView extends ItemView {
 
     this.tabBarEl = container.createDiv({ cls: 'herdr-tab-bar' });
     this.tabBarEl.addEventListener('wheel', (e) => this.wheelTabs(e), { passive: false });
-    this.tabBarObserver = new ResizeObserver(() => this.fitTabs());
+    this.tabBarObserver = new ResizeObserver(() => this.scrollActiveTabIntoView());
     this.tabBarObserver.observe(this.tabBarEl);
     this.terminalContainerEl = container.createDiv({ cls: 'herdr-terminal-container' });
 
@@ -941,22 +941,13 @@ export class HerdrTerminalView extends ItemView {
         menu.showAtMouseEvent(e);
       }
     });
-    this.fitTabs();
+    this.scrollActiveTabIntoView();
   }
 
-  /**
-   * Squeezes the tabs when each would get under 100px (close buttons go, inactive tabs show only their
-   * icon, which still carries the status), then brings the active tab into view. Judged from the bar's
-   * width and the tab count, not the tabs' own widths, which squeezing changes.
-   */
-  private fitTabs() {
-    const listEl = this.tabBarEl?.querySelector<HTMLElement>('.herdr-tab-list');
-    if (!listEl) return;
-    const actions = this.tabBarEl.querySelector<HTMLElement>('.herdr-tab-actions');
-    const room = this.tabBarEl.clientWidth - (actions?.offsetWidth ?? 0);
-    const count = listEl.childElementCount;
-    this.tabBarEl.toggleClass('is-compact', room > 0 && count > 0 && room / count < 100);
-    listEl.querySelector<HTMLElement>('.herdr-tab-item.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  /** Brings the active tab into view when the tab bar resizes or re-renders. */
+  private scrollActiveTabIntoView() {
+    this.tabBarEl?.querySelector<HTMLElement>('.herdr-tab-item.is-active')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
   /**
