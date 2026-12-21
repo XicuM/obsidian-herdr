@@ -434,8 +434,8 @@ describe('renderTabs', () => {
     const conv = { tab_id: 't2', pane_id: 't2', label: 'Done task', agent: 'claude', status: 'done', turn: 3, seen: 2 };
     plugin.markTabSeen = vi.fn(() => true);
     view.renderTabs = vi.fn();
-    view.updateDetectedBackground = vi.fn();
-    view.attachToPane = vi.fn();
+    view.panes[0].updateDetectedBackground = vi.fn();
+    view.panes[0].attachToPane = vi.fn();
 
     view.switchToTab(conv);
     expect(plugin.markTabSeen).toHaveBeenCalledWith(conv);
@@ -450,7 +450,7 @@ describe('renderTabs', () => {
     view.switchToTab(conv);
     expect(plugin.markTabSeen).toHaveBeenCalledTimes(2);
     expect(view.renderTabs).toHaveBeenCalledTimes(1);
-    expect(view.attachToPane).toHaveBeenCalledTimes(1);
+    expect(view.panes[0].attachToPane).toHaveBeenCalledTimes(1);
   });
 
   it('marks active tab seen and re-renders when interacting with the terminal', () => {
@@ -538,12 +538,28 @@ describe('renderTabs', () => {
 
     const tabs = view.tabBarEl.querySelectorAll('.herdr-tab-item') as NodeListOf<HTMLElement>;
     tabs[0].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
-    expect(Menu.last?.items.map((i) => i.title)).toEqual(['Rename tab', 'Move right', 'Close tab']);
+    expect(Menu.last?.items.map((i) => i.title)).toEqual([
+      'Rename tab',
+      'Move right',
+      'Open in new tab',
+      'Open in split right',
+      'Open in split down',
+      'Open in new sidebar pane',
+      'Close tab'
+    ]);
     Menu.last?.items[1].click?.();
     expect(plugin.reorderTab).toHaveBeenCalledWith('t1', 't2', false);
 
     tabs[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
-    expect(Menu.last?.items.map((i) => i.title)).toEqual(['Rename tab', 'Move left', 'Close tab']);
+    expect(Menu.last?.items.map((i) => i.title)).toEqual([
+      'Rename tab',
+      'Move left',
+      'Open in new tab',
+      'Open in split right',
+      'Open in split down',
+      'Open in new sidebar pane',
+      'Close tab'
+    ]);
     Menu.last?.items[1].click?.();
     expect(plugin.reorderTab).toHaveBeenCalledWith('t2', 't1', true);
   });
@@ -623,7 +639,7 @@ describe('handleResize with status bar and padding', () => {
     Object.defineProperty(container, 'clientHeight', { value: 800, configurable: true });
 
     view.terminalContainerEl = container;
-    view.getStatusBarOverlap = vi.fn(() => 30);
+    view.panes[0].getStatusBarOverlap = vi.fn(() => 30);
 
     const resizeMock = vi.fn();
     const clearMock = vi.fn();
@@ -706,5 +722,307 @@ describe('handleResize with status bar and padding', () => {
 
     expect(container.style.paddingBottom).toBe('');
     container.remove();
+  });
+});
+
+describe('split panes', () => {
+  const origResizeObserver = globalThis.ResizeObserver;
+  const origMatchMedia = window.matchMedia;
+
+  beforeEach(() => {
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    window.matchMedia = vi.fn(() => ({
+      matches: false,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    })) as unknown as typeof window.matchMedia;
+    plugin.getConversations = () => [
+      { tab_id: 't1', pane_id: 'p1', label: 'first', status: 'idle', agent: 'claude' },
+      { tab_id: 't2', pane_id: 'p2', label: 'second', status: 'idle', agent: 'codex' }
+    ];
+    plugin.wantsSkillOffer = vi.fn(() => false);
+    plugin.closeConversationTab = vi.fn();
+    plugin.splitTerminalView = vi.fn();
+    plugin.setActiveView = vi.fn();
+    plugin.createTerminalStream = vi.fn(() => ({
+      isRunning: true,
+      start: vi.fn(),
+      resize: vi.fn(),
+      sendInput: vi.fn(),
+      close: vi.fn()
+    }));
+    view.contentEl = createMockEl();
+    view.panes[0].paneEl = createMockEl();
+    view.panes[0].tabBarEl = createMockEl();
+    view.panes[0].terminalContainerEl = createMockEl();
+    view.currentTabId = 't1';
+    view.currentPaneId = 'p1';
+  });
+
+  afterEach(() => {
+    globalThis.ResizeObserver = origResizeObserver;
+    window.matchMedia = origMatchMedia;
+  });
+
+  it('splits horizontally and vertically, creating a divider and auto-selecting a different tab', () => {
+    expect(view.isSplit()).toBe(false);
+
+    view.split('horizontal');
+    expect(view.isSplit()).toBe(true);
+    expect(view.contentEl.classList.contains('is-split')).toBe(true);
+    expect(view.contentEl.classList.contains('is-split-horizontal')).toBe(true);
+    expect(view.contentEl.querySelector('.herdr-split-divider')).not.toBeNull();
+    expect(view.getActiveTabId()).toBe('t2');
+
+    // Switching split direction reuses the existing second pane.
+    view.split('vertical');
+    expect(view.panes).toHaveLength(2);
+    expect(view.contentEl.classList.contains('is-split-vertical')).toBe(true);
+    expect(view.contentEl.classList.contains('is-split-horizontal')).toBe(false);
+  });
+
+  it('closes a split pane without closing any herdr conversation tab', () => {
+    view.split('horizontal');
+    expect(view.panes).toHaveLength(2);
+
+    const secondPane = view.panes[1];
+    view.closePane(secondPane);
+
+    expect(view.isSplit()).toBe(false);
+    expect(view.panes).toHaveLength(1);
+    expect(view.contentEl.classList.contains('is-split')).toBe(false);
+    expect(view.contentEl.querySelector('.herdr-split-divider')).toBeNull();
+    expect(view.getActiveTabId()).toBe('t1');
+    expect(plugin.closeConversationTab).not.toHaveBeenCalled();
+  });
+
+  it('routes getActiveTabId and sendReference to the focused pane', () => {
+    view.split('horizontal');
+    const p1Send = vi.fn();
+    const p2Send = vi.fn();
+    view.panes[0].stream = { isRunning: true, sendInput: p1Send, close: vi.fn(), resize: vi.fn() };
+    view.panes[1].stream = { isRunning: true, sendInput: p2Send, close: vi.fn(), resize: vi.fn() };
+
+    // Second pane is focused right after split().
+    expect(view.getActiveTabId()).toBe('t2');
+    view.sendReference('note.md');
+    expect(p2Send).toHaveBeenCalledTimes(1);
+    expect(p1Send).not.toHaveBeenCalled();
+
+    // Focus first pane.
+    view.setActivePane(view.panes[0]);
+    expect(view.getActiveTabId()).toBe('t1');
+    view.sendReference('note.md');
+    expect(p1Send).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not render a split button in tab actions, only + and close-split when split', () => {
+    view.renderTabs();
+    expect(view.tabBarEl.querySelector('.herdr-split-btn')).toBeNull();
+    expect(view.tabBarEl.querySelector('.herdr-close-split-btn')).toBeNull();
+    expect(view.tabBarEl.querySelectorAll('.herdr-tab-actions .herdr-action-btn')).toHaveLength(1);
+
+    view.split('horizontal');
+    expect(view.tabBarEl.querySelector('.herdr-split-btn')).toBeNull();
+    expect(view.tabBarEl.querySelector('.herdr-close-split-btn')).not.toBeNull();
+    expect(view.tabBarEl.querySelectorAll('.herdr-tab-actions .herdr-action-btn')).toHaveLength(2);
+  });
+
+  it('splits on dragging a tab onto the edge drop zone without sending text to the stream', () => {
+    const mockSend = vi.fn();
+    view.panes[0].dispose();
+    view.panes[0].mount(view.contentEl, { tab_id: 't1', pane_id: 'p1', label: 'first', status: 'idle', agent: 'claude' });
+    view.panes[0].stream = { isRunning: true, sendInput: mockSend, close: vi.fn(), resize: vi.fn() };
+    const termEl = view.panes[0].terminalContainerEl;
+    termEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 400, right: 400, bottom: 400, x: 0, y: 0, toJSON: () => ({}) });
+
+    const dataTransfer = {
+      types: ['application/x-herdr-tab'],
+      dropEffect: '',
+      getData: (type: string) => (type === 'application/x-herdr-tab' ? 't2' : '')
+    };
+
+    const dragOver = (clientX: number, clientY: number) => {
+      const ev = new Event('dragover', { bubbles: true, cancelable: true }) as DragEvent;
+      Object.defineProperty(ev, 'clientX', { value: clientX });
+      Object.defineProperty(ev, 'clientY', { value: clientY });
+      Object.defineProperty(ev, 'dataTransfer', { value: dataTransfer });
+      termEl.dispatchEvent(ev);
+    };
+
+    const dropAt = (clientX: number, clientY: number) => {
+      const ev = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent;
+      Object.defineProperty(ev, 'clientX', { value: clientX });
+      Object.defineProperty(ev, 'clientY', { value: clientY });
+      Object.defineProperty(ev, 'dataTransfer', { value: dataTransfer });
+      termEl.dispatchEvent(ev);
+    };
+
+    // Drag onto right edge -> overlay shows zone-right and drop splits horizontally after
+    dragOver(380, 200);
+    const overlay = termEl.querySelector('.herdr-split-drop-overlay') as HTMLElement;
+    expect(overlay.classList.contains('zone-right')).toBe(true);
+
+    dropAt(380, 200);
+    expect(overlay.classList.contains('zone-right')).toBe(false);
+    expect(view.isSplit()).toBe(true);
+    expect(view.contentEl.classList.contains('is-split-horizontal')).toBe(true);
+    expect(view.panes[0].currentTabId).toBe('t1');
+    expect(view.panes[1].currentTabId).toBe('t2');
+    // Tabs are partitioned, never duplicated across tab bars.
+    expect(view.panes[0].tabBarEl.querySelectorAll('.herdr-tab-item')).toHaveLength(1);
+    expect(view.panes[0].tabBarEl.querySelector('.herdr-tab-label')?.textContent).toBe('first');
+    expect(view.panes[1].tabBarEl.querySelectorAll('.herdr-tab-item')).toHaveLength(1);
+    expect(view.panes[1].tabBarEl.querySelector('.herdr-tab-label')?.textContent).toBe('second');
+    expect(mockSend).not.toHaveBeenCalled();
+
+    // Close and drag onto left edge -> dragged tab lands in panes[0]
+    view.closePane(view.panes[1]);
+    expect(view.panes[0].tabBarEl.querySelectorAll('.herdr-tab-item')).toHaveLength(2);
+    dragOver(20, 200);
+    expect(overlay.classList.contains('zone-left')).toBe(true);
+    dropAt(20, 200);
+    expect(overlay.classList.contains('zone-left')).toBe(false);
+    expect(view.contentEl.classList.contains('is-split-horizontal')).toBe(true);
+    expect(view.panes[0].currentTabId).toBe('t2');
+    expect(view.panes[1].currentTabId).toBe('t1');
+
+    // Close and drag onto bottom edge -> vertical split after
+    view.closePane(view.panes[0]);
+    const termEl2 = view.panes[0].terminalContainerEl;
+    termEl2.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 400, right: 400, bottom: 400, x: 0, y: 0, toJSON: () => ({}) });
+    const overBottom = new Event('dragover', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(overBottom, 'clientX', { value: 200 });
+    Object.defineProperty(overBottom, 'clientY', { value: 380 });
+    Object.defineProperty(overBottom, 'dataTransfer', { value: dataTransfer });
+    termEl2.dispatchEvent(overBottom);
+    const dropBottom = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(dropBottom, 'clientX', { value: 200 });
+    Object.defineProperty(dropBottom, 'clientY', { value: 380 });
+    Object.defineProperty(dropBottom, 'dataTransfer', { value: dataTransfer });
+    termEl2.dispatchEvent(dropBottom);
+    expect(view.contentEl.classList.contains('is-split-vertical')).toBe(true);
+    expect(view.panes[1].currentTabId).toBe('t2');
+
+    // Dropping the last tab from pane 1 onto center of pane 0 collapses the empty split
+    const overCenter = new Event('dragover', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(overCenter, 'clientX', { value: 200 });
+    Object.defineProperty(overCenter, 'clientY', { value: 200 });
+    Object.defineProperty(overCenter, 'dataTransfer', { value: dataTransfer });
+    termEl2.dispatchEvent(overCenter);
+    expect((termEl2.querySelector('.herdr-split-drop-overlay') as HTMLElement).classList.contains('zone-center')).toBe(true);
+    const dropCenter = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(dropCenter, 'clientX', { value: 200 });
+    Object.defineProperty(dropCenter, 'clientY', { value: 200 });
+    Object.defineProperty(dropCenter, 'dataTransfer', { value: dataTransfer });
+    termEl2.dispatchEvent(dropCenter);
+    expect(view.isSplit()).toBe(false);
+    expect(view.panes[0].currentTabId).toBe('t2');
+    expect(view.panes[0].tabBarEl.querySelectorAll('.herdr-tab-item')).toHaveLength(2);
+  });
+
+  it('supports pinned single-agent mode for normal Obsidian tabs', async () => {
+    const poppedLeaf = { updateHeader: vi.fn() };
+    const poppedView = new HerdrTerminalView(poppedLeaf as any, plugin);
+    (poppedView as any).panes[0].tabBarEl = createMockEl();
+    (poppedView as any).panes[0].terminalContainerEl = createMockEl();
+    plugin.renderAllViews = vi.fn();
+
+    await poppedView.setState({ pinnedTabId: 't2' }, {} as any);
+    expect(poppedView.isPinned()).toBe(true);
+    expect(poppedView.getPinnedTabId()).toBe('t2');
+    expect(poppedView.getDisplayText()).toBe('second');
+    expect(poppedView.getState()).toEqual({ pinnedTabId: 't2' });
+    expect(poppedLeaf.updateHeader).toHaveBeenCalled();
+    expect(plugin.renderAllViews).toHaveBeenCalled();
+
+    // Inner tab bar is hidden in pinned mode.
+    (poppedView as any).panes[0].tabBarEl.toggle = vi.fn();
+    poppedView.renderTabs();
+    expect((poppedView as any).panes[0].tabBarEl.toggle).toHaveBeenCalledWith(false);
+
+    // Sidebar view excludes popped-out tab.
+    plugin.getPoppedOutTabIds = () => new Set(['t2']);
+    expect(view.getConversationsForPane(view.panes[0]).map((c: any) => c.tab_id)).toEqual(['t1']);
+
+    // Closing the pinned tab clears pinnedTabId and refreshes sidebar views.
+    plugin.renderAllViews.mockClear();
+    await poppedView.onClose();
+    expect(poppedView.getPinnedTabId()).toBeNull();
+    expect(plugin.renderAllViews).toHaveBeenCalledTimes(1);
+  });
+
+  it('adds Return to Herdr sidebar to the pane menu only when pinned', async () => {
+    const unpinnedMenu = new Menu();
+    view.onPaneMenu(unpinnedMenu, 'tab-header');
+    expect(unpinnedMenu.items.map((i) => i.title)).not.toContain('Return to Herdr sidebar');
+
+    const poppedView = new HerdrTerminalView({ updateHeader: vi.fn() } as any, plugin);
+    (poppedView as any).panes[0].tabBarEl = createMockEl();
+    (poppedView as any).panes[0].terminalContainerEl = createMockEl();
+    plugin.returnTabToSidebar = vi.fn();
+    await poppedView.setState({ pinnedTabId: 't2' }, {} as any);
+
+    const pinnedMenu = new Menu();
+    poppedView.onPaneMenu(pinnedMenu, 'tab-header');
+    const item = pinnedMenu.items.find((i) => i.title === 'Return to Herdr sidebar');
+    expect(item).toBeDefined();
+    item?.click?.();
+    expect(plugin.returnTabToSidebar).toHaveBeenCalledWith(poppedView);
+  });
+
+  it('moves tabs between panes without duplication and auto-closes empty splits on tab close', () => {
+    const convs = [
+      { tab_id: 't1', pane_id: 'p1', label: 'first', status: 'idle', agent: 'claude' },
+      { tab_id: 't2', pane_id: 'p2', label: 'second', status: 'idle', agent: 'codex' },
+      { tab_id: 't3', pane_id: 'p3', label: 'third', status: 'idle', agent: 'agy' }
+    ];
+    plugin.getConversations = () => convs;
+
+    view.split('vertical', 't3');
+    expect(view.panes[0].tabBarEl.querySelectorAll('.herdr-tab-item')).toHaveLength(2);
+    expect(view.panes[1].tabBarEl.querySelectorAll('.herdr-tab-item')).toHaveLength(1);
+
+    // Move t2 from pane 0 to pane 1 -> pane 0 has [t1], pane 1 has [t2, t3]
+    view.moveTabToPane('t2', view.panes[1]);
+    expect(view.isSplit()).toBe(true);
+    expect([...view.panes[0].ownedTabIds]).toEqual(['t1']);
+    expect([...view.panes[1].ownedTabIds].sort()).toEqual(['t2', 't3']);
+    expect(view.panes[0].tabBarEl.querySelectorAll('.herdr-tab-item')).toHaveLength(1);
+    expect(view.panes[1].tabBarEl.querySelectorAll('.herdr-tab-item')).toHaveLength(2);
+
+    // Closing t1 (the last tab in pane 0) auto-collapses the split
+    convs.shift();
+    view.renderTabs();
+    expect(view.isSplit()).toBe(false);
+    expect(view.panes[0].tabBarEl.querySelectorAll('.herdr-tab-item')).toHaveLength(2);
+  });
+
+  it('assigns newly created tabs to the pane where + was clicked', () => {
+    const convs = [
+      { tab_id: 't1', pane_id: 'p1', label: 'first', status: 'idle', agent: 'claude' },
+      { tab_id: 't2', pane_id: 'p2', label: 'second', status: 'idle', agent: 'codex' }
+    ];
+    plugin.getConversations = () => convs;
+    plugin.getInstalledAgents = () => [];
+    plugin.newShellTab = vi.fn(() => {
+      convs.push({ tab_id: 't3', pane_id: 'p3', label: 'shell', status: 'idle', agent: '' });
+      view.renderTabs();
+    });
+
+    view.split('horizontal', 't2');
+    view.setActivePane(view.panes[0]);
+    const plusBtn0 = view.panes[0].tabBarEl.querySelector('.herdr-tab-actions .herdr-action-btn') as HTMLElement;
+    plusBtn0.click();
+
+    expect([...view.panes[0].ownedTabIds].sort()).toEqual(['t1', 't3']);
+    expect([...view.panes[1].ownedTabIds]).toEqual(['t2']);
   });
 });

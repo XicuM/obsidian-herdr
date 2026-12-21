@@ -62,6 +62,8 @@ export class ItemView {
   containerEl: any;
   app: any;
   registerEvent(_ref: any) {}
+  async setState(_state: any, _result: any) {}
+  onPaneMenu(_menu: any, _source: string) {}
   constructor(leaf: any) {
     this.leaf = leaf;
   }

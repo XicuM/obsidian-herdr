@@ -6,7 +6,7 @@ import { Display, TerminalStream, TerminalStreamCallbacks } from './terminalStre
 import { Conversation } from './resolver';
 import { getTerminalTheme, hexColor } from './terminalTheme';
 import { HerdrSwitcherModal, HarnessPickerModal, ActionItem } from './switcherModal';
-import { HerdrTerminalView, HERDR_VIEW_TYPE } from './terminalView';
+import { HerdrTerminalView, HERDR_VIEW_TYPE, getDraggingTabId, clearDraggingTabId } from './terminalView';
 import { RenameTabModal } from './renameModal';
 import { criticMarkupEditor, renderCriticMarkup, resolveAll, changeAt } from './criticMarkup';
 
@@ -65,6 +65,8 @@ export default class HerdrPlugin extends Plugin {
   private renderedKey = '';
   private convByTab = new Map<string, Conversation>();
   private currentActiveTabId?: string;
+  private lastFocusedView: HerdrTerminalView | null = null;
+  private obsidianDropOverlay: HTMLElement | null = null;
   private audioCtx: AudioContext | null = null;
   private installedAgents: string[] = [];
 
@@ -89,6 +91,49 @@ export default class HerdrPlugin extends Plugin {
       id: 'open-view',
       name: 'Open terminal view',
       callback: () => void this.activateTerminalView()
+    });
+
+    this.addCommand({
+      id: 'split-view',
+      name: 'Split terminal view (new sidebar pane)',
+      callback: () => void this.splitTerminalView()
+    });
+
+    this.addCommand({
+      id: 'split-right',
+      name: 'Split terminal right',
+      callback: async () => {
+        await this.activateTerminalView();
+        this.getTerminalView()?.split('horizontal');
+      }
+    });
+
+    this.addCommand({
+      id: 'split-down',
+      name: 'Split terminal down',
+      callback: async () => {
+        await this.activateTerminalView();
+        this.getTerminalView()?.split('vertical');
+      }
+    });
+
+    this.addCommand({
+      id: 'close-split',
+      name: 'Close terminal split',
+      callback: () => this.getTerminalView()?.closeActiveSplit()
+    });
+
+    this.addCommand({
+      id: 'return-to-sidebar',
+      name: 'Return tab to Herdr sidebar',
+      callback: () => {
+        const active = this.app.workspace.getActiveViewOfType(HerdrTerminalView) ?? this.lastFocusedView;
+        if (active?.isPinned()) {
+          void this.returnTabToSidebar(active);
+        } else {
+          new Notice('Active tab is not a popped-out Herdr tab.');
+        }
+      }
     });
 
     this.addCommand({
@@ -126,7 +171,8 @@ export default class HerdrPlugin extends Plugin {
       name: 'Rename active tab',
       callback: () => {
         const convs = this.getConversations();
-        const active = convs.find((c) => c.tab_id === this.currentActiveTabId) || convs[0];
+        const activeId = this.getTerminalView()?.getActiveTabId() ?? this.currentActiveTabId;
+        const active = convs.find((c) => c.tab_id === activeId) || convs[0];
         if (active) {
           this.promptRename(active);
         } else {
@@ -220,6 +266,84 @@ export default class HerdrPlugin extends Plugin {
       this.addSendItem(menu, ref);
     });
 
+    // Drag a Herdr agent tab onto a normal Obsidian editor pane/tab bar to open it as a native tab.
+    this.registerDomEvent(document, 'dragover', (e) => {
+      if (!getDraggingTabId()) {
+        this.hideObsidianDropOverlay();
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.herdr-view-container')) {
+        this.hideObsidianDropOverlay();
+        return;
+      }
+      const dropTarget = target?.closest<HTMLElement>('.workspace-leaf, .workspace-tabs');
+      if (!dropTarget) {
+        this.hideObsidianDropOverlay();
+        return;
+      }
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      this.showObsidianDropOverlay(dropTarget);
+    });
+    this.registerDomEvent(document, 'dragend', () => {
+      this.hideObsidianDropOverlay();
+    });
+    this.registerDomEvent(document, 'drop', (e) => {
+      this.hideObsidianDropOverlay();
+      if (!getDraggingTabId()) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.herdr-view-container')) return;
+      if (!target?.closest('.workspace-leaf, .workspace-tabs')) return;
+      e.preventDefault();
+      const tabId = e.dataTransfer?.getData('application/x-herdr-tab') || getDraggingTabId();
+      clearDraggingTabId();
+      if (!tabId) return;
+      let matchedLeaf: WorkspaceLeaf | undefined;
+      this.app.workspace.iterateAllLeaves((leaf) => {
+        if (matchedLeaf || leaf.view instanceof HerdrTerminalView) return;
+        const leafWithEls = leaf as unknown as { containerEl?: HTMLElement; parent?: { containerEl?: HTMLElement } };
+        if (leafWithEls.containerEl?.contains(target) || leafWithEls.parent?.containerEl?.contains(target)) {
+          matchedLeaf = leaf;
+        }
+      });
+      void this.openTabInObsidianLeaf(tabId, matchedLeaf);
+    });
+
+    // Drag a popped-out Obsidian agent tab back onto the Herdr sidebar to re-dock it.
+    this.registerDomEvent(window, 'mouseup', (e) => {
+      const draggable = (this.app as App & {
+        dragManager?: { draggable?: { type?: string; source?: WorkspaceLeaf; leaf?: WorkspaceLeaf } };
+      }).dragManager?.draggable;
+      const draggedLeaf = draggable?.source ?? draggable?.leaf;
+      if (!(draggedLeaf?.view instanceof HerdrTerminalView) || !draggedLeaf.view.isPinned()) return;
+      const pinnedView = draggedLeaf.view;
+      const matchedSidebar = this.getTerminalViews().find((v) => {
+        if (v.isPinned() || !v.contentEl) return false;
+        const rect = v.contentEl.getBoundingClientRect();
+        return e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+      });
+      if (matchedSidebar) {
+        window.setTimeout(() => void this.returnTabToSidebar(pinnedView, matchedSidebar), 0);
+      }
+    }, true);
+
+    // If a popped-out tab is dropped onto the sidebar's own tab header group, absorb it back.
+    this.registerEvent(this.app.workspace.on('layout-change', () => {
+      const views = this.getTerminalViews();
+      const sidebars = views.filter((v) => !v.isPinned());
+      if (sidebars.length === 0) return;
+      for (const v of views) {
+        if (!v.isPinned()) continue;
+        const pinnedParent = (v.leaf as WorkspaceLeaf & { parent?: unknown }).parent;
+        if (!pinnedParent) continue;
+        const sameGroupSidebar = sidebars.find((s) => (s.leaf as WorkspaceLeaf & { parent?: unknown }).parent === pinnedParent);
+        if (sameGroupSidebar) {
+          void this.returnTabToSidebar(v, sameGroupSidebar);
+        }
+      }
+    }));
+
     this.addSettingTab(new HerdrSettingTab(this.app, this));
 
     this.connect();
@@ -235,9 +359,28 @@ export default class HerdrPlugin extends Plugin {
   }
 
   onunload() {
+    this.obsidianDropOverlay?.remove();
+    this.obsidianDropOverlay = null;
     this.disconnect();
     void this.audioCtx?.close();
     this.audioCtx = null;
+  }
+
+  private showObsidianDropOverlay(el: HTMLElement): void {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    if (!this.obsidianDropOverlay) {
+      this.obsidianDropOverlay = document.body.createDiv({ cls: 'herdr-obsidian-drop-overlay' });
+    }
+    this.obsidianDropOverlay.style.setProperty('--herdr-drop-top', `${rect.top + 4}px`);
+    this.obsidianDropOverlay.style.setProperty('--herdr-drop-left', `${rect.left + 4}px`);
+    this.obsidianDropOverlay.style.setProperty('--herdr-drop-width', `${Math.max(0, rect.width - 8)}px`);
+    this.obsidianDropOverlay.style.setProperty('--herdr-drop-height', `${Math.max(0, rect.height - 8)}px`);
+    this.obsidianDropOverlay.classList.add('is-visible');
+  }
+
+  private hideObsidianDropOverlay(): void {
+    this.obsidianDropOverlay?.classList.remove('is-visible');
   }
 
   /** Connects to herdr-core: the vault's tabs again on every change it reports. */
@@ -294,16 +437,17 @@ export default class HerdrPlugin extends Plugin {
 
     this.settings.tabOrder = currentList;
     await this.saveSettings();
-    this.getTerminalView()?.renderTabs();
+    for (const v of this.getTerminalViews()) v.renderTabs();
   }
 
   public async activateTerminalView(): Promise<void> {
     const { workspace } = this.app;
     let leaf: WorkspaceLeaf | null = null;
     const leaves = workspace.getLeavesOfType(HERDR_VIEW_TYPE);
+    const sidebarLeaf = leaves.find((l) => l.view instanceof HerdrTerminalView && !l.view.isPinned()) ?? leaves[0];
 
-    if (leaves.length > 0) {
-      leaf = leaves[0];
+    if (sidebarLeaf) {
+      leaf = sidebarLeaf;
     } else {
       leaf = workspace.getRightLeaf(false);
       if (leaf) {
@@ -316,6 +460,83 @@ export default class HerdrPlugin extends Plugin {
 
     if (leaf) {
       await workspace.revealLeaf(leaf);
+    }
+  }
+
+  public async openTabInObsidianLeaf(tabId: string, targetLeaf?: WorkspaceLeaf): Promise<void> {
+    const existing = this.app.workspace.getLeavesOfType(HERDR_VIEW_TYPE)
+      .find((l) => l.view instanceof HerdrTerminalView && l.view.getPinnedTabId() === tabId);
+    if (existing) {
+      await this.app.workspace.revealLeaf(existing);
+      return;
+    }
+    if (targetLeaf) {
+      this.app.workspace.setActiveLeaf(targetLeaf, { focus: true });
+    }
+    const leaf = this.app.workspace.getLeaf('tab');
+    await leaf.setViewState({
+      type: HERDR_VIEW_TYPE,
+      active: true,
+      state: { pinnedTabId: tabId }
+    });
+    await this.app.workspace.revealLeaf(leaf);
+    this.renderAllViews();
+  }
+
+  public getPoppedOutTabIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const v of this.getTerminalViews()) {
+      const id = v.getPinnedTabId();
+      if (id) ids.add(id);
+    }
+    return ids;
+  }
+
+  public getSidebarTerminalView(): HerdrTerminalView | null {
+    const sidebars = this.getTerminalViews().filter((v) => !v.isPinned());
+    if (this.lastFocusedView && sidebars.includes(this.lastFocusedView)) {
+      return this.lastFocusedView;
+    }
+    return sidebars[0] ?? null;
+  }
+
+  public async returnTabToSidebar(view: HerdrTerminalView, targetSidebar?: HerdrTerminalView): Promise<void> {
+    const tabId = view.getPinnedTabId();
+    if (!tabId) return;
+    view.clearPinnedTabId();
+    view.leaf?.detach?.();
+    this.renderAllViews();
+    const sidebar = targetSidebar ?? this.getSidebarTerminalView();
+    if (sidebar) {
+      const conv = this.convByTab.get(tabId);
+      if (conv) sidebar.switchToTab(conv);
+      await this.app.workspace.revealLeaf(sidebar.leaf);
+    }
+  }
+
+  public renderAllViews(): void {
+    for (const v of this.getTerminalViews()) v.renderTabs();
+  }
+
+  public async splitTerminalView(tabId?: string): Promise<void> {
+    const { workspace } = this.app;
+    const prevTabId = this.getTerminalView()?.getActiveTabId() ?? this.currentActiveTabId;
+    const leaf = workspace.getRightLeaf(true);
+    if (!leaf) return;
+    await leaf.setViewState({
+      type: HERDR_VIEW_TYPE,
+      active: true
+    });
+    await workspace.revealLeaf(leaf);
+    if (leaf.view instanceof HerdrTerminalView) {
+      this.setActiveView(leaf.view);
+      const requested = tabId ? this.convByTab.get(tabId) : undefined;
+      if (requested) {
+        leaf.view.switchToTab(requested);
+      } else {
+        const other = this.getConversations().find((c) => c.tab_id !== prevTabId);
+        if (other) leaf.view.switchToTab(other);
+      }
     }
   }
 
@@ -372,12 +593,24 @@ export default class HerdrPlugin extends Plugin {
     return null;
   }
 
+  public setActiveView(view: HerdrTerminalView): void {
+    this.lastFocusedView = view;
+    const activeTabId = view.getActiveTabId();
+    if (activeTabId) this.currentActiveTabId = activeTabId;
+  }
+
+  public getTerminalViews(): HerdrTerminalView[] {
+    return this.app.workspace.getLeavesOfType(HERDR_VIEW_TYPE)
+      .map((l) => l.view)
+      .filter((v): v is HerdrTerminalView => v instanceof HerdrTerminalView);
+  }
+
   public getTerminalView(): HerdrTerminalView | null {
-    const leaves = this.app.workspace.getLeavesOfType(HERDR_VIEW_TYPE);
-    if (leaves.length > 0 && leaves[0].view instanceof HerdrTerminalView) {
-      return leaves[0].view;
+    const views = this.getTerminalViews();
+    if (this.lastFocusedView && views.includes(this.lastFocusedView)) {
+      return this.lastFocusedView;
     }
-    return null;
+    return views[0] ?? null;
   }
 
   /**
@@ -419,7 +652,7 @@ export default class HerdrPlugin extends Plugin {
     this.settings.agentSkillOffered = true;
     await this.saveSettings();
     if (install) await this.installAgentSkill();
-    this.getTerminalView()?.renderTabs();
+    for (const v of this.getTerminalViews()) v.renderTabs();
   }
 
   /**
@@ -461,7 +694,7 @@ export default class HerdrPlugin extends Plugin {
     const key = JSON.stringify(convs);
     if (key !== this.renderedKey) {
       this.renderedKey = key;
-      this.getTerminalView()?.renderTabs();
+      for (const v of this.getTerminalViews()) v.renderTabs();
     }
   }
 
@@ -645,7 +878,8 @@ export default class HerdrPlugin extends Plugin {
   private switchNext() {
     const convs = this.getConversations();
     if (convs.length === 0) return;
-    const currIdx = convs.findIndex((c) => c.tab_id === this.currentActiveTabId);
+    const activeId = this.getTerminalView()?.getActiveTabId() ?? this.currentActiveTabId;
+    const currIdx = convs.findIndex((c) => c.tab_id === activeId);
     const nextIdx = currIdx === -1 ? 0 : (currIdx + 1) % convs.length;
     void this.activateConversation(convs[nextIdx]);
   }
@@ -653,7 +887,8 @@ export default class HerdrPlugin extends Plugin {
   private switchPrev() {
     const convs = this.getConversations();
     if (convs.length === 0) return;
-    const currIdx = convs.findIndex((c) => c.tab_id === this.currentActiveTabId);
+    const activeId = this.getTerminalView()?.getActiveTabId() ?? this.currentActiveTabId;
+    const currIdx = convs.findIndex((c) => c.tab_id === activeId);
     const prevIdx = currIdx === -1 ? 0 : (currIdx - 1 + convs.length) % convs.length;
     void this.activateConversation(convs[prevIdx]);
   }
@@ -680,7 +915,7 @@ export class HerdrSettingTab extends PluginSettingTab {
     (this.plugin.settings as unknown as Record<string, unknown>)[key] = val;
     await this.plugin.saveSettings();
     if (key === 'themeMode' || key === 'fontSize') {
-      this.plugin.getTerminalView()?.updateSettings();
+      for (const v of this.plugin.getTerminalViews()) v.updateSettings();
     }
   }
 

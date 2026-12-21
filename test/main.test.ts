@@ -121,7 +121,7 @@ describe('refreshState', () => {
 
   it('only re-renders the tab bar when the conversations changed', () => {
     const view = { renderTabs: vi.fn() };
-    plugin.getTerminalView = () => view;
+    plugin.getTerminalViews = () => [view];
     plugin.applyTabs(tabs('a'));
     plugin.applyTabs(tabs('a'));
     expect(view.renderTabs).toHaveBeenCalledTimes(1);
@@ -336,5 +336,104 @@ describe('completion sound', () => {
     } finally {
       (globalThis as { AudioContext?: unknown }).AudioContext = orig;
     }
+  });
+});
+
+describe('multi-leaf terminal views', () => {
+  it('fans out applyTabs and reorderTab to all open HerdrTerminalView instances', async () => {
+    const { HerdrTerminalView } = await import('../src/terminalView');
+    const v1 = new HerdrTerminalView({} as any, plugin);
+    const v2 = new HerdrTerminalView({} as any, plugin);
+    const r1 = vi.spyOn(v1, 'renderTabs');
+    const r2 = vi.spyOn(v2, 'renderTabs');
+    leaves.push({ view: v1 }, { view: v2 });
+
+    plugin.applyTabs([conv(1), conv(2)]);
+    expect(r1).toHaveBeenCalledTimes(1);
+    expect(r2).toHaveBeenCalledTimes(1);
+
+    await plugin.reorderTab('t2', 't1', true);
+    expect(r1).toHaveBeenCalledTimes(2);
+    expect(r2).toHaveBeenCalledTimes(2);
+  });
+
+  it('tracks the last focused view and falls back to the first open leaf', async () => {
+    const { HerdrTerminalView } = await import('../src/terminalView');
+    const v1 = new HerdrTerminalView({} as any, plugin);
+    const v2 = new HerdrTerminalView({} as any, plugin);
+    (v2 as any).currentTabId = 't2';
+    leaves.push({ view: v1 }, { view: v2 });
+
+    expect(plugin.getTerminalView()).toBe(v1);
+    plugin.setActiveView(v2);
+    expect(plugin.getTerminalView()).toBe(v2);
+    expect(plugin.currentActiveTabId).toBe('t2');
+
+    // If the focused leaf is closed, falls back to the remaining leaf.
+    leaves.pop();
+    expect(plugin.getTerminalView()).toBe(v1);
+  });
+
+  it('opens a new right sidebar leaf via splitTerminalView and switches to a different tab', async () => {
+    const { HerdrTerminalView } = await import('../src/terminalView');
+    const v1 = new HerdrTerminalView({} as any, plugin);
+    const v2 = new HerdrTerminalView({} as any, plugin);
+    (v1 as any).currentTabId = 't1';
+    const switchSpy = vi.spyOn(v2, 'switchToTab').mockImplementation(() => {});
+    const newLeaf = { setViewState: vi.fn(async () => {}), view: v2 };
+    plugin.app.workspace.getRightLeaf = vi.fn(() => newLeaf);
+    plugin.app.workspace.revealLeaf = vi.fn(async () => {});
+    leaves.push({ view: v1 });
+    plugin.convByTab = new Map([['t1', conv(1)], ['t2', conv(2)]]);
+
+    await plugin.splitTerminalView();
+    expect(plugin.app.workspace.getRightLeaf).toHaveBeenCalledWith(true);
+    expect(newLeaf.setViewState).toHaveBeenCalledWith({ type: 'herdr-obsidian-terminal-view', active: true });
+    expect(plugin.app.workspace.revealLeaf).toHaveBeenCalledWith(newLeaf);
+    expect(switchSpy).toHaveBeenCalledWith(conv(2));
+
+    switchSpy.mockClear();
+    await plugin.splitTerminalView('t1');
+    expect(switchSpy).toHaveBeenCalledWith(conv(1));
+  });
+
+  it('opens an agent tab as a normal pinned Obsidian tab leaf via openTabInObsidianLeaf', async () => {
+    const newLeaf = { setViewState: vi.fn(async () => {}) };
+    const targetLeaf = { id: 'editor' } as any;
+    plugin.app.workspace.setActiveLeaf = vi.fn();
+    plugin.app.workspace.getLeaf = vi.fn(() => newLeaf);
+    plugin.app.workspace.revealLeaf = vi.fn(async () => {});
+
+    await plugin.openTabInObsidianLeaf('t2', targetLeaf);
+    expect(plugin.app.workspace.setActiveLeaf).toHaveBeenCalledWith(targetLeaf, { focus: true });
+    expect(plugin.app.workspace.getLeaf).toHaveBeenCalledWith('tab');
+    expect(newLeaf.setViewState).toHaveBeenCalledWith({
+      type: 'herdr-obsidian-terminal-view',
+      active: true,
+      state: { pinnedTabId: 't2' }
+    });
+    expect(plugin.app.workspace.revealLeaf).toHaveBeenCalledWith(newLeaf);
+  });
+
+  it('returns a popped-out pinned tab back to the sidebar via returnTabToSidebar', async () => {
+    const { HerdrTerminalView } = await import('../src/terminalView');
+    const sidebarLeaf = { id: 'sidebar' } as any;
+    const sidebarView = new HerdrTerminalView(sidebarLeaf, plugin);
+    const pinnedLeaf = { id: 'pinned', detach: vi.fn() } as any;
+    const pinnedView = new HerdrTerminalView(pinnedLeaf, plugin);
+    await pinnedView.setState({ pinnedTabId: 't2' }, {} as any);
+
+    const switchSpy = vi.spyOn(sidebarView, 'switchToTab').mockImplementation(() => {});
+    const renderSpy = vi.spyOn(sidebarView, 'renderTabs').mockImplementation(() => {});
+    plugin.app.workspace.revealLeaf = vi.fn(async () => {});
+    plugin.convByTab = new Map([['t1', conv(1)], ['t2', conv(2)]]);
+    leaves.push({ view: sidebarView }, { view: pinnedView });
+
+    await plugin.returnTabToSidebar(pinnedView);
+    expect(pinnedView.getPinnedTabId()).toBeNull();
+    expect(pinnedLeaf.detach).toHaveBeenCalledTimes(1);
+    expect(renderSpy).toHaveBeenCalled();
+    expect(switchSpy).toHaveBeenCalledWith(conv(2));
+    expect(plugin.app.workspace.revealLeaf).toHaveBeenCalledWith(sidebarLeaf);
   });
 });

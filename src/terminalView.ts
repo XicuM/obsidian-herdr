@@ -1,5 +1,5 @@
 import { AGENT_LOGOS } from './agentLogos';
-import { App, ItemView, WorkspaceLeaf, Menu, Notice, TFile, TFolder, TAbstractFile, addIcon, setIcon } from 'obsidian';
+import { App, ItemView, WorkspaceLeaf, ViewStateResult, Menu, Notice, TFile, TFolder, TAbstractFile, addIcon, setIcon } from 'obsidian';
 import { IBufferLine, ILink, Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Conversation } from './resolver';
@@ -8,6 +8,7 @@ import { getTerminalTheme, hexColor, TerminalThemeColors } from './terminalTheme
 import type HerdrPlugin from './main';
 
 export const HERDR_VIEW_TYPE = 'herdr-obsidian-terminal-view';
+export type SplitDirection = 'horizontal' | 'vertical';
 
 // Omarchy's universal copy sends SUPER+C into this window as a synthesized Ctrl+C whose Control
 // modifier rides on the event itself: no Control key is down, so no Control keydown precedes it.
@@ -61,64 +62,77 @@ export function inkOn(hex: string): string {
 /** The local tab asking to install the agent skill; herdr knows nothing of it. */
 const SKILL_OFFER_TAB = 'herdr-obsidian:skill-offer';
 
-export class HerdrTerminalView extends ItemView {
-  private plugin: HerdrPlugin;
-  private terminal: Terminal | null = null;
-  private fitAddon: FitAddon | null = null;
-  private stream: TerminalStream | null = null;
-  private streamErrored = false;
-  private currentPaneId: string | null = null;
-  private currentTabId: string | null = null;
+type DropZone = 'left' | 'right' | 'top' | 'bottom' | 'center';
+const DROP_ZONE_CLASSES = ['zone-left', 'zone-right', 'zone-top', 'zone-bottom', 'zone-center'];
 
-  private tabBarEl!: HTMLElement;
-  private terminalContainerEl!: HTMLElement;
-  private skillOfferEl!: HTMLElement;
-  private emptyStateEl!: HTMLElement;
-  private resizeObserver!: ResizeObserver;
-  private tabBarObserver!: ResizeObserver;
+/** Tab currently being dragged across Herdr panes or into a normal Obsidian tab. */
+let draggingTabId: string | null = null;
+
+export function getDraggingTabId(): string | null {
+  return draggingTabId;
+}
+
+export function clearDraggingTabId(): void {
+  draggingTabId = null;
+}
+
+export class HerdrPane {
+  public terminal: Terminal | null = null;
+  public fitAddon: FitAddon | null = null;
+  public stream: TerminalStream | null = null;
+  public streamErrored = false;
+  public currentPaneId: string | null = null;
+  public currentTabId: string | null = null;
+  public ownedTabIds: Set<string> | null = null;
+
+  public paneEl: HTMLElement | null = null;
+  public tabBarEl!: HTMLElement;
+  public terminalContainerEl!: HTMLElement;
+  public skillOfferEl!: HTMLElement;
+  public emptyStateEl!: HTMLElement;
+  private resizeObserver: ResizeObserver | null = null;
+  private tabBarObserver: ResizeObserver | null = null;
   /** Wheel gesture state: one tab per notch, or per stretch of a touchpad swipe. */
   private swipe = { acc: 0, steps: 0, at: 0, last: 0 };
   private statusBarObserved = false;
-  private themeObserver!: MutationObserver;
   private dragCounter = 0;
   private bgUpdateRaf: number | null = null;
   private currentDetectedBg: string | null = null;
+  private dropOverlayEl: HTMLElement | null = null;
+  private currentDropZone: DropZone | null = null;
   /** The theme from settings and Obsidian's CSS, cached: resolving it reads computed styles. */
-  private baseTheme!: TerminalThemeColors;
+  public baseTheme!: TerminalThemeColors;
   private onDragEnter: ((e: DragEvent) => void) | null = null;
   private onDragOver: ((e: DragEvent) => void) | null = null;
   private onDragLeave: ((e: DragEvent) => void) | null = null;
   private onDrop: ((e: DragEvent) => void) | null = null;
 
-  constructor(leaf: WorkspaceLeaf, plugin: HerdrPlugin) {
-    super(leaf);
-    this.plugin = plugin;
-  }
+  constructor(private view: HerdrTerminalView, private plugin: HerdrPlugin) {}
 
-  getViewType(): string {
-    return HERDR_VIEW_TYPE;
-  }
+  public mount(parent: HTMLElement, initialTab?: Conversation) {
+    this.paneEl = parent.createDiv({ cls: 'herdr-pane' });
+    this.paneEl.addEventListener('mousedown', () => this.view.setActivePane(this));
 
-  getDisplayText(): string {
-    return 'Herdr';
-  }
-
-  getIcon(): string {
-    return 'bot';
-  }
-
-  async onOpen() {
-    this.containerEl?.addClass('is-herdr-leaf');
-    this.containerEl?.closest('.workspace-leaf')?.classList.add('is-herdr-leaf');
-    const container = this.contentEl;
-    container.empty();
-    container.addClass('herdr-view-container');
-
-    this.tabBarEl = container.createDiv({ cls: 'herdr-tab-bar' });
+    this.tabBarEl = this.paneEl.createDiv({ cls: 'herdr-tab-bar' });
     this.tabBarEl.addEventListener('wheel', (e) => this.wheelTabs(e), { passive: false });
+    this.tabBarEl.addEventListener('dragover', (e) => {
+      if (!this.isTabDrag(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    });
+    this.tabBarEl.addEventListener('drop', (e) => {
+      if (!this.isTabDrag(e) || e.defaultPrevented) return;
+      e.preventDefault();
+      const fromTabId = e.dataTransfer?.getData('application/x-herdr-tab') || draggingTabId;
+      draggingTabId = null;
+      this.view.clearDropOverlays();
+      if (fromTabId && this.view.isSplit()) {
+        this.view.moveTabToPane(fromTabId, this);
+      }
+    });
     this.tabBarObserver = new ResizeObserver(() => this.scrollActiveTabIntoView());
     this.tabBarObserver.observe(this.tabBarEl);
-    this.terminalContainerEl = container.createDiv({ cls: 'herdr-terminal-container' });
+    this.terminalContainerEl = this.paneEl.createDiv({ cls: 'herdr-terminal-container' });
 
     // The terminal scrolls its own history: keep Obsidian from scrolling the view as well.
     this.terminalContainerEl.addEventListener('wheel', (e) => {
@@ -127,18 +141,23 @@ export class HerdrTerminalView extends ItemView {
       }
     }, { passive: false });
 
-    // Drag-and-drop support: drag files or paragraphs directly into the terminal
+    // Drag-and-drop support: drag tabs to split/move, or files/paragraphs into the terminal
     this.onDragEnter = (e: DragEvent) => {
       e.preventDefault();
       this.dragCounter++;
-      if (this.dragCounter === 1) {
-        this.terminalContainerEl.addClass('herdr-drop-active');
+      if (!this.isTabDrag(e) && this.dragCounter === 1) {
+        this.terminalContainerEl.classList.add('herdr-drop-active');
       }
     };
 
     this.onDragOver = (e: DragEvent) => {
       e.preventDefault();
-      if (e.dataTransfer) {
+      if (this.isTabDrag(e)) {
+        if (e.dataTransfer) {
+          e.dataTransfer.dropEffect = 'move';
+        }
+        this.setDropZone(this.computeDropZone(e));
+      } else if (e.dataTransfer) {
         e.dataTransfer.dropEffect = 'copy';
       }
     };
@@ -147,14 +166,36 @@ export class HerdrTerminalView extends ItemView {
       this.dragCounter--;
       if (this.dragCounter <= 0) {
         this.dragCounter = 0;
-        this.terminalContainerEl.removeClass('herdr-drop-active');
+        this.terminalContainerEl.classList.remove('herdr-drop-active');
+        this.clearDropOverlay();
       }
     };
 
     this.onDrop = (e: DragEvent) => {
       e.preventDefault();
       this.dragCounter = 0;
-      this.terminalContainerEl.removeClass('herdr-drop-active');
+      this.terminalContainerEl.classList.remove('herdr-drop-active');
+      if (this.isTabDrag(e)) {
+        const tabId = e.dataTransfer?.getData('application/x-herdr-tab') || draggingTabId;
+        const zone = this.currentDropZone ?? this.computeDropZone(e);
+        draggingTabId = null;
+        this.view.clearDropOverlays();
+        if (tabId) {
+          if (zone === 'center') {
+            this.view.moveTabToPane(tabId, this);
+          } else if (zone === 'right') {
+            this.view.split('horizontal', tabId, 'after');
+          } else if (zone === 'left') {
+            this.view.split('horizontal', tabId, 'before');
+          } else if (zone === 'bottom') {
+            this.view.split('vertical', tabId, 'after');
+          } else if (zone === 'top') {
+            this.view.split('vertical', tabId, 'before');
+          }
+        }
+        return;
+      }
+      this.view.setActivePane(this);
       this.handleDrop(e);
     };
 
@@ -163,28 +204,14 @@ export class HerdrTerminalView extends ItemView {
     this.terminalContainerEl.addEventListener('dragleave', this.onDragLeave);
     this.terminalContainerEl.addEventListener('drop', this.onDrop);
 
+    this.dropOverlayEl = this.terminalContainerEl.createDiv({ cls: 'herdr-split-drop-overlay' });
+
     this.initTerminal();
 
     this.resizeObserver = new ResizeObserver(() => {
       this.handleResize();
     });
     this.resizeObserver.observe(this.terminalContainerEl);
-
-    if (typeof this.registerEvent === 'function' && this.plugin?.app?.workspace?.on) {
-      this.registerEvent(this.plugin.app.workspace.on('resize', () => {
-        this.handleResize();
-      }));
-      this.registerEvent(this.plugin.app.workspace.on('layout-change', () => {
-        this.handleResize();
-      }));
-    }
-
-    // Watch Obsidian theme changes (light/dark toggle + CSS variable updates)
-    this.themeObserver = new MutationObserver(() => {
-      this.applyTheme();
-    });
-    this.themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
-    this.themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
 
     this.skillOfferEl = this.terminalContainerEl.createDiv({ cls: 'herdr-skill-offer' });
     this.skillOfferEl.createEl('h3', { text: 'Let agents open notes?' });
@@ -194,7 +221,12 @@ export class HerdrTerminalView extends ItemView {
     const answers = this.skillOfferEl.createDiv({ cls: 'herdr-skill-offer-buttons' });
     answers.createEl('button', { cls: 'mod-cta', text: 'Yes' }).addEventListener('click', () => void this.plugin.answerSkillOffer(true));
     answers.createEl('button', { text: 'No' }).addEventListener('click', () => void this.plugin.answerSkillOffer(false));
-    if (this.plugin.wantsSkillOffer()) this.currentTabId = SKILL_OFFER_TAB;
+    if (initialTab) {
+      this.currentTabId = initialTab.tab_id;
+      this.currentPaneId = initialTab.pane_id;
+    } else if (this.plugin.wantsSkillOffer()) {
+      this.currentTabId = SKILL_OFFER_TAB;
+    }
 
     this.emptyStateEl = this.terminalContainerEl.createDiv({ cls: 'herdr-empty-state' });
     this.emptyStateEl.createDiv({ cls: 'herdr-empty-title', text: 'No terminal tabs' });
@@ -202,24 +234,24 @@ export class HerdrTerminalView extends ItemView {
     emptyNewBtn.addEventListener('click', () => void this.plugin.newShellTab());
 
     this.renderTabs();
+    if (initialTab) {
+      this.attachToPane(initialTab.pane_id, true);
+    }
   }
 
-  async onClose() {
-    this.containerEl?.removeClass('is-herdr-leaf');
-    this.containerEl?.closest('.workspace-leaf')?.classList.remove('is-herdr-leaf');
-    if (this.onDragEnter) {
+  public dispose() {
+    if (this.onDragEnter && this.terminalContainerEl) {
       this.terminalContainerEl.removeEventListener('dragenter', this.onDragEnter);
-      this.terminalContainerEl.removeEventListener('dragover', this.onDragOver);
-      this.terminalContainerEl.removeEventListener('dragleave', this.onDragLeave);
-      this.terminalContainerEl.removeEventListener('drop', this.onDrop);
+      if (this.onDragOver) this.terminalContainerEl.removeEventListener('dragover', this.onDragOver);
+      if (this.onDragLeave) this.terminalContainerEl.removeEventListener('dragleave', this.onDragLeave);
+      if (this.onDrop) this.terminalContainerEl.removeEventListener('drop', this.onDrop);
     }
     this.tabBarObserver?.disconnect();
+    this.tabBarObserver = null;
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
+      this.resizeObserver = null;
       this.statusBarObserved = false;
-    }
-    if (this.themeObserver) {
-      this.themeObserver.disconnect();
     }
     if (this.bgUpdateRaf !== null) {
       window.cancelAnimationFrame(this.bgUpdateRaf);
@@ -230,6 +262,8 @@ export class HerdrTerminalView extends ItemView {
       this.terminal.dispose();
       this.terminal = null;
     }
+    this.paneEl?.remove();
+    this.paneEl = null;
   }
 
   public applyTheme() {
@@ -247,10 +281,11 @@ export class HerdrTerminalView extends ItemView {
     const effectiveBg = detected || fallback;
     if (effectiveBg !== this.currentDetectedBg) {
       this.currentDetectedBg = effectiveBg;
-      this.contentEl.style.setProperty('--herdr-tab-bg', effectiveBg);
+      const targetEl = this.paneEl ?? this.view.contentEl;
+      targetEl.style.setProperty('--herdr-tab-bg', effectiveBg);
       // A program painting its own background takes the active tab with it: its text follows.
-      if (detected && /^#[0-9a-f]{6}$/i.test(detected)) this.contentEl.style.setProperty('--herdr-tab-ink', inkOn(detected));
-      else this.contentEl.style.removeProperty('--herdr-tab-ink');
+      if (detected && /^#[0-9a-f]{6}$/i.test(detected)) targetEl.style.setProperty('--herdr-tab-ink', inkOn(detected));
+      else targetEl.style.removeProperty('--herdr-tab-ink');
       if (this.terminal.options.theme?.background !== effectiveBg) {
         this.terminal.options.theme = {
           ...baseTheme,
@@ -260,7 +295,7 @@ export class HerdrTerminalView extends ItemView {
     }
   }
 
-  private paletteIndexToHex(idx: number): string | null {
+  public paletteIndexToHex(idx: number): string | null {
     if (idx < 0 || idx > 255) return null;
     if (idx >= 16 && idx <= 231) {
       const i = idx - 16;
@@ -448,6 +483,7 @@ export class HerdrTerminalView extends ItemView {
     });
 
     this.terminalContainerEl.addEventListener('mousedown', () => {
+      this.view.setActivePane(this);
       this.markActiveTabSeen();
     });
 
@@ -456,6 +492,7 @@ export class HerdrTerminalView extends ItemView {
     this.terminal.attachCustomKeyEventHandler((event: KeyboardEvent) => this.handleCustomKeyEvent(event));
 
     this.terminal.onData((data) => {
+      this.view.setActivePane(this);
       this.markActiveTabSeen();
       this.stream?.sendInput(data);
     });
@@ -556,14 +593,14 @@ export class HerdrTerminalView extends ItemView {
   }
 
   private stepTab(step: 1 | -1) {
-    const convs = this.plugin.getConversations();
+    const convs = this.view.getConversationsForPane(this);
     if (convs.length === 0) return;
     const idx = convs.findIndex((c) => c.tab_id === this.currentTabId);
     const nextIdx = idx === -1 ? (step > 0 ? 0 : convs.length - 1) : (idx + step + convs.length) % convs.length;
-    this.switchToTab(convs[nextIdx]);
+    this.view.switchToTab(convs[nextIdx]);
   }
 
-  private getStatusBarOverlap(): number {
+  public getStatusBarOverlap(): number {
     const statusBar = document.querySelector('.status-bar');
     if (!statusBar) return 0;
     const sbRect = statusBar.getBoundingClientRect();
@@ -582,7 +619,7 @@ export class HerdrTerminalView extends ItemView {
     return 0;
   }
 
-  private handleResize() {
+  public handleResize() {
     if (!this.terminal || !this.terminalContainerEl) return;
     try {
       const statusBar = document.querySelector('.status-bar');
@@ -643,7 +680,7 @@ export class HerdrTerminalView extends ItemView {
     }
   }
 
-  private openTerminalLink(raw: string, newLeaf: boolean | 'tab', shown = '') {
+  public openTerminalLink(raw: string, newLeaf: boolean | 'tab', shown = '') {
     let target = raw.trim();
     if (target.startsWith('file://')) {
       try {
@@ -679,7 +716,26 @@ export class HerdrTerminalView extends ItemView {
     if (!this.tabBarEl) return;
     this.tabBarEl.empty();
 
-    const convs = this.plugin.getConversations();
+    const convs = this.view.getConversationsForPane(this);
+    if (this.view.isPinned()) {
+      this.tabBarEl.toggle(false);
+      this.skillOfferEl?.toggle(false);
+      const isEmpty = convs.length === 0;
+      this.emptyStateEl?.toggle(isEmpty);
+      this.terminalContainerEl?.toggleClass('is-empty', isEmpty);
+      if (!isEmpty) {
+        const target = convs[0];
+        (this.view.leaf as WorkspaceLeaf & { updateHeader?: () => void })?.updateHeader?.();
+        if (this.currentTabId !== target.tab_id || this.currentPaneId !== target.pane_id) {
+          this.currentTabId = target.tab_id;
+          this.currentPaneId = target.pane_id;
+          this.plugin.markTabSeen?.(target);
+          this.attachToPane(target.pane_id);
+        }
+      }
+      return;
+    }
+
     const offering = this.plugin.wantsSkillOffer();
     if (this.currentTabId === SKILL_OFFER_TAB && !offering) this.currentTabId = null;
     this.skillOfferEl?.toggle(this.currentTabId === SKILL_OFFER_TAB);
@@ -697,6 +753,7 @@ export class HerdrTerminalView extends ItemView {
       tabEl.setAttribute('role', 'tab');
       tabEl.setAttribute('aria-selected', isActive ? 'true' : 'false');
       tabEl.addEventListener('click', () => {
+        this.view.setActivePane(this);
         this.currentTabId = SKILL_OFFER_TAB;
         this.renderTabs();
       });
@@ -714,203 +771,243 @@ export class HerdrTerminalView extends ItemView {
       const listEl = this.tabBarEl.createDiv({ cls: 'herdr-tab-list' });
 
       for (let idx = 0; idx < convs.length; idx++) {
-      const c = convs[idx];
-      const isActive = c.tab_id === this.currentTabId;
-      const tabEl = listEl.createDiv({
-        cls: `herdr-tab-item ${isActive ? 'is-active' : ''}`
-      });
+        const c = convs[idx];
+        const isActive = c.tab_id === this.currentTabId;
+        const tabEl = listEl.createDiv({
+          cls: `herdr-tab-item ${isActive ? 'is-active' : ''}`
+        });
 
-      const innerEl = tabEl.createDiv({ cls: 'herdr-tab-inner' });
+        const innerEl = tabEl.createDiv({ cls: 'herdr-tab-inner' });
 
-      // Agent logo (or terminal icon for shells): a spinner while working, a slow sky one while monitoring, a corner badge when done/blocked.
-      const agent = (c.agent || '').toLowerCase();
-      const logo = AGENT_LOGOS.find((l) => l.names.some((n) => agent.includes(n)));
-      const statusEl = innerEl.createDiv({ cls: `herdr-tab-status status-${c.status}` });
-      statusEl.setAttribute('role', 'img');
-      statusEl.setAttribute('aria-label', `Status: ${c.status}`);
-      const iconEl = statusEl.createSpan({ cls: 'herdr-tab-icon' });
-      if (logo) {
-        iconEl.appendChild(new DOMParser().parseFromString(logo.svg, 'image/svg+xml').documentElement);
-        if (logo.tint) iconEl.style.color = logo.tint;
-      } else {
-        setIcon(iconEl, 'terminal');
-      }
-      if (c.status === 'working') {
-        statusEl.createSpan({ cls: 'herdr-status-spinner' }).setAttribute('aria-hidden', 'true');
-      } else if (c.status === 'monitoring') {
-        statusEl.createSpan({ cls: 'herdr-status-ring status-monitoring' }).setAttribute('aria-hidden', 'true');
-      } else if (c.status === 'done' || c.status === 'blocked') {
-        statusEl.createSpan({ cls: `herdr-status-badge status-${c.status}` }).setAttribute('aria-hidden', 'true');
-      }
-
-      // Tab label
-      innerEl.createDiv({ cls: 'herdr-tab-label', text: c.label });
-
-      // Close button (x) — native clickable-icon styling with Lucide 'x'
-      const closeBtn = innerEl.createDiv({ cls: 'herdr-tab-close clickable-icon' });
-      closeBtn.setAttribute('role', 'button');
-      closeBtn.setAttribute('aria-label', `Close ${c.label}`);
-      setIcon(closeBtn, 'x');
-
-      closeBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        void this.plugin.closeConversationTab(c);
-      });
-
-      tabEl.setAttribute('role', 'tab');
-      tabEl.setAttribute('aria-selected', isActive ? 'true' : 'false');
-      tabEl.setAttribute('aria-label', `${c.label}, ${c.status}${isActive ? ', active' : ''}`);
-      tabEl.setAttribute('title', c.label);
-      tabEl.setAttribute('tabindex', '0');
-
-      // Keyboard activation (Enter/Space) and Arrow navigation for a11y
-      tabEl.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          this.switchToTab(c);
-        } else if (e.key === 'ArrowRight') {
-          const next = tabEl.nextElementSibling as HTMLElement | null;
-          if (next && next.classList.contains('herdr-tab-item')) {
-            e.preventDefault();
-            next.focus();
-          }
-        } else if (e.key === 'ArrowLeft') {
-          const prev = tabEl.previousElementSibling as HTMLElement | null;
-          if (prev && prev.classList.contains('herdr-tab-item')) {
-            e.preventDefault();
-            prev.focus();
-          }
+        // Agent logo (or terminal icon for shells): a spinner while working, a slow sky one while monitoring, a corner badge when done/blocked.
+        const agent = (c.agent || '').toLowerCase();
+        const logo = AGENT_LOGOS.find((l) => l.names.some((n) => agent.includes(n)));
+        const statusEl = innerEl.createDiv({ cls: `herdr-tab-status status-${c.status}` });
+        statusEl.setAttribute('role', 'img');
+        statusEl.setAttribute('aria-label', `Status: ${c.status}`);
+        const iconEl = statusEl.createSpan({ cls: 'herdr-tab-icon' });
+        if (logo) {
+          iconEl.appendChild(new DOMParser().parseFromString(logo.svg, 'image/svg+xml').documentElement);
+          if (logo.tint) iconEl.style.color = logo.tint;
+        } else {
+          setIcon(iconEl, 'terminal');
         }
-      });
+        if (c.status === 'working') {
+          statusEl.createSpan({ cls: 'herdr-status-spinner' }).setAttribute('aria-hidden', 'true');
+        } else if (c.status === 'monitoring') {
+          statusEl.createSpan({ cls: 'herdr-status-ring status-monitoring' }).setAttribute('aria-hidden', 'true');
+        } else if (c.status === 'done' || c.status === 'blocked') {
+          statusEl.createSpan({ cls: `herdr-status-badge status-${c.status}` }).setAttribute('aria-hidden', 'true');
+        }
 
-      // Tab selection
-      tabEl.addEventListener('click', (e) => {
-        if (closeBtn.contains(e.target as Node)) return;
-        this.switchToTab(c);
-      });
+        // Tab label
+        innerEl.createDiv({ cls: 'herdr-tab-label', text: c.label });
 
-      // Drag-and-drop tab reordering (only when multiple tabs exist)
-      const canReorder = convs.length > 1;
-      if (canReorder) {
-        tabEl.setAttribute('draggable', 'true');
+        // Close button (x) — native clickable-icon styling with Lucide 'x'
+        const closeBtn = innerEl.createDiv({ cls: 'herdr-tab-close clickable-icon' });
+        closeBtn.setAttribute('role', 'button');
+        closeBtn.setAttribute('aria-label', `Close ${c.label}`);
+        setIcon(closeBtn, 'x');
 
-        tabEl.addEventListener('dragstart', (e) => {
-          if (e.dataTransfer) {
-            e.dataTransfer.setData('application/x-herdr-tab', c.tab_id);
-            e.dataTransfer.setData('text/plain', c.tab_id);
-            e.dataTransfer.effectAllowed = 'move';
-          }
-          tabEl.addClass('is-dragging');
-        });
-
-        tabEl.addEventListener('dragend', () => {
-          tabEl.removeClass('is-dragging');
-          listEl.querySelectorAll('.herdr-tab-item').forEach((el) => {
-            el.removeClass('drop-target-left');
-            el.removeClass('drop-target-right');
-          });
-        });
-
-        tabEl.addEventListener('dragover', (e) => {
-          if (tabEl.classList.contains('is-dragging')) return;
-          e.preventDefault();
-          if (e.dataTransfer) {
-            e.dataTransfer.dropEffect = 'move';
-          }
-          const rect = tabEl.getBoundingClientRect();
-          const midX = rect.left + rect.width / 2;
-          if (e.clientX < midX) {
-            tabEl.addClass('drop-target-left');
-            tabEl.removeClass('drop-target-right');
-          } else {
-            tabEl.addClass('drop-target-right');
-            tabEl.removeClass('drop-target-left');
-          }
-        });
-
-        tabEl.addEventListener('dragleave', () => {
-          tabEl.removeClass('drop-target-left');
-          tabEl.removeClass('drop-target-right');
-        });
-
-        tabEl.addEventListener('drop', (e) => {
-          e.preventDefault();
-          const fromTabId = e.dataTransfer?.getData('application/x-herdr-tab')
-            || e.dataTransfer?.getData('text/plain');
-          tabEl.removeClass('drop-target-left');
-          tabEl.removeClass('drop-target-right');
-          if (!fromTabId || fromTabId === c.tab_id) return;
-
-          const rect = tabEl.getBoundingClientRect();
-          const isBefore = e.clientX < rect.left + rect.width / 2;
-          void this.plugin.reorderTab(fromTabId, c.tab_id, isBefore);
-        });
-      }
-
-      // Middle click to close tab (matches Obsidian tab behavior)
-      tabEl.addEventListener('auxclick', (e) => {
-        if (e.button === 1) {
-          e.preventDefault();
+        closeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
           void this.plugin.closeConversationTab(c);
-        }
-      });
-
-      // Tab context menu (Rename, Close)
-      tabEl.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        const menu = new Menu();
-        menu.addItem((item) => {
-          item.setTitle('Rename tab')
-            .setIcon('pencil')
-            .onClick(() => {
-              this.plugin.promptRename(c);
-            });
         });
-        if (idx > 0) {
-          menu.addItem((item) => {
-            item.setTitle('Move left')
-              .setIcon('arrow-left')
-              .onClick(() => {
-                void this.plugin.reorderTab(c.tab_id, convs[idx - 1].tab_id, true);
-              });
+
+        tabEl.setAttribute('role', 'tab');
+        tabEl.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        tabEl.setAttribute('aria-label', `${c.label}, ${c.status}${isActive ? ', active' : ''}`);
+        tabEl.setAttribute('title', c.label);
+        tabEl.setAttribute('tabindex', '0');
+
+        // Keyboard activation (Enter/Space) and Arrow navigation for a11y
+        tabEl.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            this.view.setActivePane(this);
+            this.switchToTab(c);
+          } else if (e.key === 'ArrowRight') {
+            const next = tabEl.nextElementSibling as HTMLElement | null;
+            if (next && next.classList.contains('herdr-tab-item')) {
+              e.preventDefault();
+              next.focus();
+            }
+          } else if (e.key === 'ArrowLeft') {
+            const prev = tabEl.previousElementSibling as HTMLElement | null;
+            if (prev && prev.classList.contains('herdr-tab-item')) {
+              e.preventDefault();
+              prev.focus();
+            }
+          }
+        });
+
+        // Tab selection
+        tabEl.addEventListener('click', (e) => {
+          if (closeBtn.contains(e.target as Node)) return;
+          this.view.setActivePane(this);
+          this.switchToTab(c);
+        });
+
+        // Drag-and-drop tab reordering and splitting
+        const canReorder = convs.length > 1 || this.view.isSplit();
+        if (canReorder) {
+          tabEl.setAttribute('draggable', 'true');
+
+          tabEl.addEventListener('dragstart', (e) => {
+            draggingTabId = c.tab_id;
+            if (e.dataTransfer) {
+              e.dataTransfer.setData('application/x-herdr-tab', c.tab_id);
+              e.dataTransfer.setData('text/plain', c.tab_id);
+              e.dataTransfer.effectAllowed = 'move';
+            }
+            tabEl.addClass('is-dragging');
+          });
+
+          tabEl.addEventListener('dragend', () => {
+            draggingTabId = null;
+            this.view.clearDropOverlays();
+            tabEl.removeClass('is-dragging');
+            listEl.querySelectorAll('.herdr-tab-item').forEach((el) => {
+              el.removeClass('drop-target-left');
+              el.removeClass('drop-target-right');
+            });
+          });
+
+          tabEl.addEventListener('dragover', (e) => {
+            if (tabEl.classList.contains('is-dragging')) return;
+            e.preventDefault();
+            if (e.dataTransfer) {
+              e.dataTransfer.dropEffect = 'move';
+            }
+            const rect = tabEl.getBoundingClientRect();
+            const midX = rect.left + rect.width / 2;
+            if (e.clientX < midX) {
+              tabEl.addClass('drop-target-left');
+              tabEl.removeClass('drop-target-right');
+            } else {
+              tabEl.addClass('drop-target-right');
+              tabEl.removeClass('drop-target-left');
+            }
+          });
+
+          tabEl.addEventListener('dragleave', () => {
+            tabEl.removeClass('drop-target-left');
+            tabEl.removeClass('drop-target-right');
+          });
+
+          tabEl.addEventListener('drop', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const fromTabId = e.dataTransfer?.getData('application/x-herdr-tab')
+              || e.dataTransfer?.getData('text/plain')
+              || draggingTabId;
+            draggingTabId = null;
+            this.view.clearDropOverlays();
+            tabEl.removeClass('drop-target-left');
+            tabEl.removeClass('drop-target-right');
+            if (!fromTabId || fromTabId === c.tab_id) return;
+
+            const rect = tabEl.getBoundingClientRect();
+            const isBefore = e.clientX < rect.left + rect.width / 2;
+            if (this.view.isSplit() && this.ownedTabIds && !this.ownedTabIds.has(fromTabId)) {
+              this.view.moveTabToPane(fromTabId, this);
+            }
+            void this.plugin.reorderTab(fromTabId, c.tab_id, isBefore);
           });
         }
-        if (idx < convs.length - 1) {
+
+        // Middle click to close tab (matches Obsidian tab behavior)
+        tabEl.addEventListener('auxclick', (e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            void this.plugin.closeConversationTab(c);
+          }
+        });
+
+        // Tab context menu (Rename, Move, Split, Close)
+        tabEl.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          const menu = new Menu();
           menu.addItem((item) => {
-            item.setTitle('Move right')
-              .setIcon('arrow-right')
+            item.setTitle('Rename tab')
+              .setIcon('pencil')
               .onClick(() => {
-                void this.plugin.reorderTab(c.tab_id, convs[idx + 1].tab_id, false);
+                this.plugin.promptRename(c);
               });
           });
-        }
-        menu.addItem((item) => {
-          item.setTitle('Close tab')
-            .setIcon('trash')
-            .onClick(() => {
-              void this.plugin.closeConversationTab(c);
+          if (idx > 0) {
+            menu.addItem((item) => {
+              item.setTitle('Move left')
+                .setIcon('arrow-left')
+                .onClick(() => {
+                  void this.plugin.reorderTab(c.tab_id, convs[idx - 1].tab_id, true);
+                });
             });
+          }
+          if (idx < convs.length - 1) {
+            menu.addItem((item) => {
+              item.setTitle('Move right')
+                .setIcon('arrow-right')
+                .onClick(() => {
+                  void this.plugin.reorderTab(c.tab_id, convs[idx + 1].tab_id, false);
+                });
+            });
+          }
+          menu.addItem((item) => {
+            item.setTitle('Open in new tab')
+              .setIcon('external-link')
+              .onClick(() => {
+                void this.plugin.openTabInObsidianLeaf(c.tab_id);
+              });
+          });
+          menu.addItem((item) => {
+            item.setTitle('Open in split right')
+              .setIcon('columns-2')
+              .onClick(() => {
+                this.view.split('horizontal', c.tab_id);
+              });
+          });
+          menu.addItem((item) => {
+            item.setTitle('Open in split down')
+              .setIcon('rows-2')
+              .onClick(() => {
+                this.view.split('vertical', c.tab_id);
+              });
+          });
+          menu.addItem((item) => {
+            item.setTitle('Open in new sidebar pane')
+              .setIcon('panel-bottom')
+              .onClick(() => {
+                void this.plugin.splitTerminalView(c.tab_id);
+              });
+          });
+          menu.addItem((item) => {
+            item.setTitle('Close tab')
+              .setIcon('trash')
+              .onClick(() => {
+                void this.plugin.closeConversationTab(c);
+              });
+          });
+          menu.showAtMouseEvent(e);
         });
-        menu.showAtMouseEvent(e);
-      });
 
-      // Double-click to rename
-      innerEl.addEventListener('dblclick', (e) => {
-        if (closeBtn.contains(e.target as Node)) return;
-        e.stopPropagation();
-        this.plugin.promptRename(c);
-      });
-
+        // Double-click to rename
+        innerEl.addEventListener('dblclick', (e) => {
+          if (closeBtn.contains(e.target as Node)) return;
+          e.stopPropagation();
+          this.plugin.promptRename(c);
+        });
+      }
     }
-  }
 
-    // Tab action on the right: native new-tab button with Lucide 'plus'
+    // Tab actions on the right: new-tab (+) and close-split (when split)
     const actionsEl = this.tabBarEl.createDiv({ cls: 'herdr-tab-actions' });
     const addTabBtn = actionsEl.createDiv({ cls: 'herdr-action-btn clickable-icon' });
     addTabBtn.setAttribute('role', 'button');
     addTabBtn.setAttribute('aria-label', 'New terminal tab');
     setIcon(addTabBtn, 'plus');
     addTabBtn.addEventListener('click', (e) => {
+      this.view.setActivePane(this);
       const agents = this.plugin.getInstalledAgents?.() ?? [];
       if (agents.length === 0) {
         void this.plugin.newShellTab();
@@ -941,6 +1038,17 @@ export class HerdrTerminalView extends ItemView {
         menu.showAtMouseEvent(e);
       }
     });
+
+    if (this.view.isSplit()) {
+      const closeSplitBtn = actionsEl.createDiv({ cls: 'herdr-action-btn herdr-close-split-btn clickable-icon' });
+      closeSplitBtn.setAttribute('role', 'button');
+      closeSplitBtn.setAttribute('aria-label', 'Close split pane');
+      setIcon(closeSplitBtn, 'x');
+      closeSplitBtn.addEventListener('click', () => {
+        this.view.closePane(this);
+      });
+    }
+
     this.scrollActiveTabIntoView();
   }
 
@@ -955,7 +1063,7 @@ export class HerdrTerminalView extends ItemView {
    * mouse sends many small events per gesture: the first 20px switch one tab, then one per further 60px,
    * at most one every 100ms so each shows. A pause or a turn starts a new gesture.
    */
-  private wheelTabs(e: WheelEvent) {
+  public wheelTabs(e: WheelEvent) {
     const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
     if (delta === 0) return;
     e.preventDefault();
@@ -971,16 +1079,16 @@ export class HerdrTerminalView extends ItemView {
       s.steps++;
       s.last = now;
     }
-    const convs = this.plugin.getConversations();
+    const convs = this.view.getConversationsForPane(this);
     const target = convs[convs.findIndex((c) => c.tab_id === this.currentTabId) + step];
-    if (target) this.switchToTab(target);
+    if (target) this.view.switchToTab(target);
   }
 
-  private markActiveTabSeen() {
+  public markActiveTabSeen() {
     if (!this.currentTabId) return;
     const conv = this.plugin.getConversations().find((c) => c.tab_id === this.currentTabId);
     if (conv && this.plugin.markTabSeen?.(conv)) {
-      this.renderTabs();
+      this.view.renderTabs();
     }
   }
 
@@ -989,14 +1097,14 @@ export class HerdrTerminalView extends ItemView {
     const streamAlive = !!this.stream?.isRunning && !this.streamErrored;
     const isSameTab = this.currentTabId === conv.tab_id && this.currentPaneId === conv.pane_id;
     if (isSameTab && streamAlive) {
-      if (marked) this.renderTabs();
+      if (marked) this.view.renderTabs();
       return;
     }
     // Same tab but stream dead/errored: force re-attach.
     this.currentTabId = conv.tab_id;
     this.currentPaneId = conv.pane_id;
     this.currentDetectedBg = null;
-    this.renderTabs();
+    this.view.renderTabs();
     this.updateDetectedBackground();
     this.attachToPane(conv.pane_id, true);
   }
@@ -1018,7 +1126,7 @@ export class HerdrTerminalView extends ItemView {
     }
   }
 
-  private attachToPane(paneId: string, force = true) {
+  public attachToPane(paneId: string, force = true) {
     if (!force && this.currentPaneId === paneId && this.stream?.isRunning) {
       return;
     }
@@ -1050,7 +1158,43 @@ export class HerdrTerminalView extends ItemView {
     this.stream.start(cols, rows);
   }
 
-  private handleDrop(e: DragEvent) {
+  private isTabDrag(e: DragEvent): boolean {
+    return draggingTabId !== null
+      || Boolean(e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('application/x-herdr-tab'));
+  }
+
+  private computeDropZone(e: DragEvent): DropZone {
+    const rect = this.terminalContainerEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return 'right';
+    const rx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const ry = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+    if (this.view.isSplit() && rx > 0.25 && rx < 0.75 && ry > 0.25 && ry < 0.75) {
+      return 'center';
+    }
+    const distances: Array<[DropZone, number]> = [
+      ['left', rx],
+      ['right', 1 - rx],
+      ['top', ry],
+      ['bottom', 1 - ry]
+    ];
+    distances.sort((a, b) => a[1] - b[1]);
+    return distances[0][0];
+  }
+
+  private setDropZone(zone: DropZone): void {
+    if (this.currentDropZone === zone) return;
+    this.clearDropOverlay();
+    this.currentDropZone = zone;
+    this.dropOverlayEl?.classList.add(`zone-${zone}`);
+  }
+
+  public clearDropOverlay(): void {
+    this.currentDropZone = null;
+    if (!this.dropOverlayEl) return;
+    this.dropOverlayEl.classList.remove(...DROP_ZONE_CLASSES);
+  }
+
+  public handleDrop(e: DragEvent) {
     this.send(() => this.resolveDropPayload(e));
   }
 
@@ -1102,9 +1246,7 @@ export class HerdrTerminalView extends ItemView {
     }
   }
 
-
-  private resolveDropPayload(e: DragEvent): string | null {
-
+  public resolveDropPayload(e: DragEvent): string | null {
     // 1. Check Obsidian's internal DragManager (dragging from File Explorer)
     // Obsidian internals: what its file explorer is dragging.
     const draggable = (this.plugin.app as App & {
@@ -1180,4 +1322,420 @@ export class HerdrTerminalView extends ItemView {
     }
     return text;
   }
+}
+
+export class HerdrTerminalView extends ItemView {
+  private plugin: HerdrPlugin;
+  private panes: HerdrPane[];
+  private activePaneIndex = 0;
+  private splitDirection: SplitDirection | null = null;
+  private splitRatio = 0.5;
+  private dividerEl: HTMLElement | null = null;
+  private themeObserver: MutationObserver | null = null;
+  private cleanupDrag: (() => void) | null = null;
+  private pinnedTabId: string | null = null;
+
+  constructor(leaf: WorkspaceLeaf, plugin: HerdrPlugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.panes = [new HerdrPane(this, this.plugin)];
+  }
+
+  private get activePane(): HerdrPane {
+    return this.panes[this.activePaneIndex] ?? this.panes[0];
+  }
+
+  // Forwarding accessors for backward compatibility with single-pane callers & unit tests.
+  private get currentTabId(): string | null { return this.activePane.currentTabId; }
+  private set currentTabId(v: string | null) { this.activePane.currentTabId = v; }
+  private get currentPaneId(): string | null { return this.activePane.currentPaneId; }
+  private set currentPaneId(v: string | null) { this.activePane.currentPaneId = v; }
+  private get terminal(): Terminal | null { return this.activePane.terminal; }
+  private set terminal(v: Terminal | null) { this.activePane.terminal = v; }
+  private get stream(): TerminalStream | null { return this.activePane.stream; }
+  private set stream(v: TerminalStream | null) { this.activePane.stream = v; }
+  private get streamErrored(): boolean { return this.activePane.streamErrored; }
+  private set streamErrored(v: boolean) { this.activePane.streamErrored = v; }
+  private get baseTheme(): TerminalThemeColors { return this.activePane.baseTheme; }
+  private set baseTheme(v: TerminalThemeColors) { this.activePane.baseTheme = v; }
+  private get tabBarEl(): HTMLElement { return this.activePane.tabBarEl; }
+  private set tabBarEl(v: HTMLElement) { this.activePane.tabBarEl = v; }
+  private get terminalContainerEl(): HTMLElement { return this.activePane.terminalContainerEl; }
+  private set terminalContainerEl(v: HTMLElement) { this.activePane.terminalContainerEl = v; }
+  private get emptyStateEl(): HTMLElement { return this.activePane.emptyStateEl; }
+  private set emptyStateEl(v: HTMLElement) { this.activePane.emptyStateEl = v; }
+
+  getViewType(): string {
+    return HERDR_VIEW_TYPE;
+  }
+
+  getDisplayText(): string {
+    if (this.pinnedTabId) {
+      return this.plugin.getConversations().find((c) => c.tab_id === this.pinnedTabId)?.label || 'Herdr';
+    }
+    return 'Herdr';
+  }
+
+  getIcon(): string {
+    return 'bot';
+  }
+
+  public getPinnedTabId(): string | null {
+    return this.pinnedTabId;
+  }
+
+  public isPinned(): boolean {
+    return this.pinnedTabId !== null;
+  }
+
+  public clearPinnedTabId(): void {
+    this.pinnedTabId = null;
+  }
+
+  onPaneMenu(menu: Menu, source: string): void {
+    super.onPaneMenu(menu, source);
+    if (this.isPinned()) {
+      menu.addItem((item) => {
+        item.setTitle('Return to Herdr sidebar')
+          .setIcon('panel-right')
+          .onClick(() => {
+            void this.plugin.returnTabToSidebar(this);
+          });
+      });
+    }
+  }
+
+  getState(): Record<string, unknown> {
+    return this.pinnedTabId ? { pinnedTabId: this.pinnedTabId } : {};
+  }
+
+  async setState(state: unknown, result: ViewStateResult): Promise<void> {
+    const pinned = (state as { pinnedTabId?: unknown } | null)?.pinnedTabId;
+    this.pinnedTabId = typeof pinned === 'string' && pinned.length > 0 ? pinned : null;
+    (this.leaf as WorkspaceLeaf & { updateHeader?: () => void })?.updateHeader?.();
+    if (this.pinnedTabId) {
+      const conv = this.plugin.getConversations().find((c) => c.tab_id === this.pinnedTabId);
+      if (conv) this.panes[0].switchToTab(conv);
+      this.plugin.renderAllViews?.();
+    }
+    await super.setState(state, result);
+  }
+
+  public isSplit(): boolean {
+    return this.panes.length > 1;
+  }
+
+  public getActiveTabId(): string | null {
+    return this.activePane.currentTabId;
+  }
+
+  public setActivePane(pane: HerdrPane): void {
+    const idx = this.panes.indexOf(pane);
+    if (idx !== -1) {
+      this.activePaneIndex = idx;
+    }
+    this.updatePaneFocusClasses();
+    this.plugin.setActiveView?.(this);
+  }
+
+  private updatePaneFocusClasses(): void {
+    for (let i = 0; i < this.panes.length; i++) {
+      this.panes[i].paneEl?.toggleClass('is-pane-focused', i === this.activePaneIndex);
+    }
+  }
+
+  private updateSplitClasses(): void {
+    const container = this.contentEl;
+    if (!container) return;
+    const split = this.panes.length > 1 && this.splitDirection !== null;
+    container.toggleClass('is-split', split);
+    container.toggleClass('is-split-horizontal', split && this.splitDirection === 'horizontal');
+    container.toggleClass('is-split-vertical', split && this.splitDirection === 'vertical');
+  }
+
+  private applySplitRatio(): void {
+    if (this.panes.length < 2) return;
+    if (this.panes[0].paneEl) {
+      this.panes[0].paneEl.style.flex = `${this.splitRatio} 1 0`;
+    }
+    if (this.panes[1].paneEl) {
+      this.panes[1].paneEl.style.flex = `${1 - this.splitRatio} 1 0`;
+    }
+  }
+
+  private createDivider(container: HTMLElement): HTMLElement {
+    const divider = container.createDiv({ cls: 'herdr-split-divider' });
+    divider.addEventListener('dblclick', () => {
+      this.splitRatio = 0.5;
+      this.applySplitRatio();
+      this.handleResize();
+    });
+    divider.addEventListener('mousedown', (e: MouseEvent) => {
+      e.preventDefault();
+      this.cleanupDrag?.();
+      divider.addClass('is-dragging');
+      const onMove = (ev: MouseEvent) => {
+        const rect = container.getBoundingClientRect();
+        if (this.splitDirection === 'horizontal' && rect.width > 0) {
+          this.splitRatio = Math.min(0.8, Math.max(0.2, (ev.clientX - rect.left) / rect.width));
+        } else if (this.splitDirection === 'vertical' && rect.height > 0) {
+          this.splitRatio = Math.min(0.8, Math.max(0.2, (ev.clientY - rect.top) / rect.height));
+        }
+        this.applySplitRatio();
+        this.handleResize();
+      };
+      const onUp = () => {
+        cleanup();
+      };
+      const cleanup = () => {
+        divider.removeClass('is-dragging');
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        if (this.cleanupDrag === cleanup) this.cleanupDrag = null;
+      };
+      this.cleanupDrag = cleanup;
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+    return divider;
+  }
+
+  public clearDropOverlays(): void {
+    for (const pane of this.panes) pane.clearDropOverlay();
+  }
+
+  private reconcilePaneOwnership(all: Conversation[]): void {
+    if (this.panes.length <= 1) return;
+    const validIds = new Set(all.map((c) => c.tab_id));
+    const claimed = new Set<string>();
+    for (const p of this.panes) {
+      if (!p.ownedTabIds) p.ownedTabIds = new Set();
+      for (const id of [...p.ownedTabIds]) {
+        if (!validIds.has(id) || claimed.has(id)) {
+          p.ownedTabIds.delete(id);
+        } else {
+          claimed.add(id);
+        }
+      }
+    }
+    const target = this.activePane;
+    target.ownedTabIds ??= new Set();
+    for (const c of all) {
+      if (!claimed.has(c.tab_id)) {
+        target.ownedTabIds.add(c.tab_id);
+        claimed.add(c.tab_id);
+      }
+    }
+  }
+
+  public getConversationsForPane(pane: HerdrPane): Conversation[] {
+    const all = this.plugin.getConversations();
+    if (this.pinnedTabId) {
+      return all.filter((c) => c.tab_id === this.pinnedTabId);
+    }
+    const popped = this.plugin.getPoppedOutTabIds?.();
+    const available = popped && popped.size > 0
+      ? all.filter((c) => !popped.has(c.tab_id))
+      : all;
+    if (this.panes.length <= 1) return available;
+    this.reconcilePaneOwnership(available);
+    return available.filter((c) => pane.ownedTabIds?.has(c.tab_id));
+  }
+
+  public moveTabToPane(tabId: string, targetPane: HerdrPane): void {
+    const all = this.plugin.getConversations();
+    const conv = all.find((c) => c.tab_id === tabId);
+    if (!conv) return;
+    if (this.panes.length <= 1) {
+      this.setActivePane(targetPane);
+      targetPane.switchToTab(conv);
+      return;
+    }
+    this.reconcilePaneOwnership(all);
+    for (const p of this.panes) {
+      p.ownedTabIds ??= new Set();
+      if (p === targetPane) {
+        p.ownedTabIds.add(tabId);
+      } else {
+        p.ownedTabIds.delete(tabId);
+      }
+    }
+    const emptyPane = this.panes.find((p) => p !== targetPane && (p.ownedTabIds?.size ?? 0) === 0);
+    if (emptyPane) {
+      this.closePane(emptyPane);
+      this.panes[0].switchToTab(conv);
+      return;
+    }
+    this.setActivePane(targetPane);
+    targetPane.switchToTab(conv);
+    this.renderTabs();
+  }
+
+  public split(direction: SplitDirection, tabId?: string, placement: 'before' | 'after' = 'after'): void {
+    const convs = this.plugin.getConversations();
+    if (this.panes.length === 1) {
+      this.splitDirection = direction;
+      this.splitRatio = 0.5;
+      const pane0 = this.panes[0];
+      const pane2 = new HerdrPane(this, this.plugin);
+      const movedTab = tabId
+        ? convs.find((c) => c.tab_id === tabId)
+        : convs.find((c) => c.tab_id !== pane0.currentTabId) ?? convs[0];
+      pane2.ownedTabIds = movedTab ? new Set([movedTab.tab_id]) : new Set();
+      pane0.ownedTabIds = new Set(convs.filter((c) => c.tab_id !== movedTab?.tab_id).map((c) => c.tab_id));
+      if (movedTab && pane0.currentTabId === movedTab.tab_id) {
+        const other = convs.find((c) => pane0.ownedTabIds?.has(c.tab_id));
+        if (other) pane0.switchToTab(other);
+      }
+      this.dividerEl = this.createDivider(this.contentEl);
+      pane2.mount(this.contentEl, movedTab);
+      if (placement === 'before' && pane0.paneEl && pane2.paneEl) {
+        this.contentEl.insertBefore(pane2.paneEl, pane0.paneEl);
+        this.contentEl.insertBefore(this.dividerEl, pane0.paneEl);
+        this.panes.unshift(pane2);
+      } else {
+        this.panes.push(pane2);
+      }
+      this.updateSplitClasses();
+      this.applySplitRatio();
+      this.setActivePane(pane2);
+      this.renderTabs();
+      this.handleResize();
+    } else {
+      this.splitDirection = direction;
+      this.updateSplitClasses();
+      if (tabId) {
+        this.moveTabToPane(tabId, this.panes[placement === 'before' ? 0 : 1]);
+        return;
+      }
+      this.renderTabs();
+      this.handleResize();
+    }
+  }
+
+  public closePane(pane: HerdrPane): void {
+    if (this.panes.length <= 1) return;
+    const idx = this.panes.indexOf(pane);
+    if (idx === -1) return;
+    this.cleanupDrag?.();
+    pane.dispose();
+    this.panes.splice(idx, 1);
+    this.panes[0].ownedTabIds = null;
+    this.dividerEl?.remove();
+    this.dividerEl = null;
+    this.splitDirection = null;
+    if (this.panes[0]?.paneEl) {
+      this.panes[0].paneEl.style.removeProperty('flex');
+    }
+    this.activePaneIndex = 0;
+    this.updateSplitClasses();
+    this.updatePaneFocusClasses();
+    this.renderTabs();
+    this.handleResize();
+  }
+
+  public closeActiveSplit(): void {
+    if (this.panes.length <= 1) return;
+    this.closePane(this.activePane);
+  }
+
+  async onOpen() {
+    this.containerEl?.addClass('is-herdr-leaf');
+    this.containerEl?.closest('.workspace-leaf')?.classList.add('is-herdr-leaf');
+    const container = this.contentEl;
+    container.empty();
+    container.addClass('herdr-view-container');
+
+    this.panes[0].mount(container);
+    this.updateSplitClasses();
+    this.updatePaneFocusClasses();
+
+    if (typeof this.registerEvent === 'function' && this.plugin?.app?.workspace?.on) {
+      this.registerEvent(this.plugin.app.workspace.on('resize', () => {
+        this.handleResize();
+      }));
+      this.registerEvent(this.plugin.app.workspace.on('layout-change', () => {
+        this.handleResize();
+      }));
+    }
+
+    // Watch Obsidian theme changes (light/dark toggle + CSS variable updates)
+    this.themeObserver = new MutationObserver(() => {
+      this.applyTheme();
+    });
+    this.themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
+    this.themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
+  }
+
+  async onClose() {
+    this.cleanupDrag?.();
+    this.containerEl?.removeClass('is-herdr-leaf');
+    this.containerEl?.closest('.workspace-leaf')?.classList.remove('is-herdr-leaf');
+    if (this.themeObserver) {
+      this.themeObserver.disconnect();
+      this.themeObserver = null;
+    }
+    this.dividerEl?.remove();
+    this.dividerEl = null;
+    for (const pane of this.panes) {
+      pane.dispose();
+    }
+    if (this.pinnedTabId) {
+      this.pinnedTabId = null;
+      this.plugin.renderAllViews?.();
+    }
+  }
+
+  public applyTheme() {
+    for (const pane of this.panes) pane.applyTheme();
+  }
+
+  public updateSettings() {
+    for (const pane of this.panes) pane.updateSettings();
+  }
+
+  public handleResize() {
+    for (const pane of this.panes) pane.handleResize();
+  }
+
+  public renderTabs() {
+    if (this.panes.length > 1) {
+      const all = this.plugin.getConversations();
+      this.reconcilePaneOwnership(all);
+      if (all.length > 0) {
+        const emptyPane = this.panes.find((p) => (p.ownedTabIds?.size ?? 0) === 0);
+        if (emptyPane) {
+          this.closePane(emptyPane);
+          return;
+        }
+      }
+    }
+    for (const pane of this.panes) pane.renderTabs();
+  }
+
+  // Methods delegated to activePane (used by HerdrPlugin and unit tests).
+  public updateDetectedBackground() { this.activePane.updateDetectedBackground(); }
+  public handleCustomKeyEvent(event: KeyboardEvent): boolean { return this.activePane.handleCustomKeyEvent(event); }
+  public switchToTab(conv: Conversation) {
+    if (this.panes.length > 1) {
+      this.reconcilePaneOwnership(this.plugin.getConversations());
+      const owner = this.panes.find((p) => p.ownedTabIds?.has(conv.tab_id));
+      if (owner) {
+        this.setActivePane(owner);
+        owner.switchToTab(conv);
+        return;
+      }
+    }
+    this.activePane.switchToTab(conv);
+  }
+  public focusPane(paneId: string) { this.activePane.focusPane(paneId); }
+  public sendReference(path: string, start?: number, end?: number) { this.activePane.sendReference(path, start, end); }
+  private openTerminalLink(raw: string, newLeaf: boolean | 'tab', shown = '') { this.activePane.openTerminalLink(raw, newLeaf, shown); }
+  private resolveDropPayload(e: DragEvent): string | null { return this.activePane.resolveDropPayload(e); }
+  private handleDrop(e: DragEvent) { this.activePane.handleDrop(e); }
+  private attachToPane(paneId: string, force = true) { this.activePane.attachToPane(paneId, force); }
+  private paletteIndexToHex(idx: number): string | null { return this.activePane.paletteIndexToHex(idx); }
+  private getStatusBarOverlap(): number { return this.activePane.getStatusBarOverlap(); }
+  private markActiveTabSeen() { this.activePane.markActiveTabSeen(); }
+  private wheelTabs(e: WheelEvent) { this.activePane.wheelTabs(e); }
 }
