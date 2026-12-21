@@ -353,8 +353,20 @@ export default class HerdrPlugin extends Plugin {
         }
         return null;
       };
-      const first = section(range.startContainer);
-      const last = section(range.endContainer);
+      // Take the blocks of the text actually selected: a range often ends at the very start of the
+      // next block (triple-click, or a drag past a line's end), which selects nothing of it.
+      const root = range.commonAncestorContainer;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let first = null, last = null;
+      for (let n: Node | null = root.nodeType === Node.TEXT_NODE ? root : walker.nextNode(); n; n = walker.nextNode()) {
+        if (!range.intersectsNode(n) || !n.textContent?.trim()) continue;
+        if (n === range.endContainer && range.endOffset === 0) continue;
+        if (n === range.startContainer && range.startOffset >= (n.textContent?.length ?? 0)) continue;
+        const info = section(n);
+        if (!info) continue;
+        first ??= info;
+        last = info;
+      }
       return first && last ? { path: view.file.path, start: first.lineStart + 1, end: last.lineEnd + 1 } : null;
     }
     return null;
