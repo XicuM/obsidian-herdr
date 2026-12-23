@@ -500,6 +500,42 @@ describe('renderTabs', () => {
     expect(Menu.last?.items.slice(2).map((i) => i.icon)).toEqual(['herdr-agent-claude', 'bot']);
   });
 
+  it('empty state renders direct 1-click actions for installed agents and Terminal', () => {
+    Menu.last = null;
+    plugin.newShellTab = vi.fn();
+    plugin.startAgentConversation = vi.fn();
+    plugin.getInstalledAgents = () => ['claude', 'codex'];
+    plugin.getConversations = () => [];
+    plugin.wantsSkillOffer = vi.fn(() => false);
+    view.tabBarEl = createMockEl();
+    view.emptyStateEl = createMockEl();
+    view.terminalContainerEl = createMockEl();
+    view.renderTabs();
+
+    expect(view.emptyStateEl.querySelector('.herdr-empty-title')?.textContent).toBe('No tabs');
+    const buttons = Array.from(view.emptyStateEl.querySelectorAll('.herdr-empty-action')) as HTMLElement[];
+    expect(buttons.map((b) => b.querySelector('.herdr-empty-action-label')?.textContent)).toEqual([
+      'Terminal',
+      'claude',
+      'codex'
+    ]);
+
+    buttons[0].click();
+    expect(Menu.last).toBeNull();
+    expect(plugin.newShellTab).toHaveBeenCalledTimes(1);
+
+    buttons[1].click();
+    expect(Menu.last).toBeNull();
+    expect(plugin.startAgentConversation).toHaveBeenCalledWith('claude');
+
+    plugin.getInstalledAgents = () => [];
+    view.renderTabs();
+    const fallbackButtons = Array.from(view.emptyStateEl.querySelectorAll('.herdr-empty-action')) as HTMLElement[];
+    expect(fallbackButtons.map((b) => b.querySelector('.herdr-empty-action-label')?.textContent)).toEqual([
+      'Terminal'
+    ]);
+  });
+
   it('switches one tab per wheel notch, and one per stretch of a touchpad swipe', () => {
     const convs = ['t1', 't2', 't3'].map((id) => ({ tab_id: id, pane_id: id, label: id, status: 'idle' }));
     plugin.getConversations = () => convs;

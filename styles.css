@@ -935,7 +935,7 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 10px;
   padding: var(--size-4-6, 24px);
   text-align: center;
 }
@@ -945,27 +945,57 @@
   font-size: var(--font-ui-medium, 15px);
 }
 
-.herdr-empty-action {
-  background: transparent;
+.herdr-empty-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 140px;
+}
+
+.herdr-empty-state button.herdr-empty-action {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  background-color: transparent;
   border: none;
   box-shadow: none;
   color: var(--text-accent);
   font-size: var(--font-ui-small, 13px);
-  padding: 4px 10px;
+  font-weight: var(--font-normal, 400);
+  padding: 6px 10px;
   height: auto;
   border-radius: var(--radius-s, 4px);
   cursor: var(--cursor, pointer);
 }
 
-.herdr-empty-action:hover {
+.herdr-empty-state button.herdr-empty-action:hover {
   color: var(--text-accent-hover);
   background-color: var(--background-modifier-hover);
   box-shadow: none;
 }
 
-.herdr-empty-action:focus-visible {
+.herdr-empty-state button.herdr-empty-action:focus-visible {
   outline: 2px solid var(--text-accent);
   outline-offset: 1px;
+}
+
+.herdr-empty-action-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.herdr-empty-action-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.herdr-empty-state button.herdr-empty-action:hover .herdr-empty-action-icon {
+  color: var(--text-accent-hover);
 }
 
 /* Mobile Terminal Accessory Key Bar */

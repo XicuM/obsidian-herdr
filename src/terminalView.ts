@@ -229,9 +229,6 @@ export class HerdrPane {
     }
 
     this.emptyStateEl = this.terminalContainerEl.createDiv({ cls: 'herdr-empty-state' });
-    this.emptyStateEl.createDiv({ cls: 'herdr-empty-title', text: 'No terminal tabs' });
-    const emptyNewBtn = this.emptyStateEl.createEl('button', { cls: 'herdr-empty-action', text: 'New terminal tab' });
-    emptyNewBtn.addEventListener('click', () => void this.plugin.newShellTab());
 
     this.renderTabs();
     if (initialTab) {
@@ -723,6 +720,7 @@ export class HerdrPane {
       const isEmpty = convs.length === 0;
       this.emptyStateEl?.toggle(isEmpty);
       this.terminalContainerEl?.toggleClass('is-empty', isEmpty);
+      if (isEmpty) this.renderEmptyState();
       if (!isEmpty) {
         const target = convs[0];
         (this.view.leaf as WorkspaceLeaf & { updateHeader?: () => void })?.updateHeader?.();
@@ -744,7 +742,10 @@ export class HerdrPane {
     this.tabBarEl.toggle(!isEmpty);
     this.emptyStateEl?.toggle(isEmpty);
     this.terminalContainerEl?.toggleClass('is-empty', isEmpty);
-    if (isEmpty) return;
+    if (isEmpty) {
+      this.renderEmptyState();
+      return;
+    }
 
     if (offering) {
       const isActive = this.currentTabId === SKILL_OFFER_TAB;
@@ -1004,7 +1005,7 @@ export class HerdrPane {
     const actionsEl = this.tabBarEl.createDiv({ cls: 'herdr-tab-actions' });
     const addTabBtn = actionsEl.createDiv({ cls: 'herdr-action-btn clickable-icon' });
     addTabBtn.setAttribute('role', 'button');
-    addTabBtn.setAttribute('aria-label', 'New terminal tab');
+    addTabBtn.setAttribute('aria-label', 'New tab');
     setIcon(addTabBtn, 'plus');
     addTabBtn.addEventListener('click', (e) => {
       this.view.setActivePane(this);
@@ -1050,6 +1051,27 @@ export class HerdrPane {
     }
 
     this.scrollActiveTabIntoView();
+  }
+
+  private renderEmptyState() {
+    if (!this.emptyStateEl) return;
+    this.emptyStateEl.empty();
+    this.emptyStateEl.createDiv({ cls: 'herdr-empty-title', text: 'No tabs' });
+    const actionsEl = this.emptyStateEl.createDiv({ cls: 'herdr-empty-actions' });
+    const addAction = (label: string, icon: string, onClick: () => void) => {
+      const btn = actionsEl.createEl('button', { cls: 'herdr-empty-action' });
+      const iconEl = btn.createSpan({ cls: 'herdr-empty-action-icon' });
+      setIcon(iconEl, icon);
+      btn.createSpan({ cls: 'herdr-empty-action-label', text: label });
+      btn.addEventListener('click', () => {
+        this.view.setActivePane(this);
+        onClick();
+      });
+    };
+    addAction('Terminal', 'terminal', () => void this.plugin.newShellTab());
+    for (const kind of this.plugin.getInstalledAgents?.() ?? []) {
+      addAction(kind, agentIcon(kind) ?? 'bot', () => void this.plugin.startAgentConversation(kind));
+    }
   }
 
   /** Brings the active tab into view when the tab bar resizes or re-renders. */
